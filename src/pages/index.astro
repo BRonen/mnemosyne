@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Upload a conversation and search your transcripts." />
+    <meta name="application-name" content="Conversation search" />
+    <meta property="og:site_name" content="Conversation search" />
+    <meta property="og:title" content="Conversation search" />
+    <meta property="og:description" content="Upload a conversation and search your transcripts." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Conversation search" />
+    <meta name="twitter:description" content="Upload a conversation and search your transcripts." />
+    <link rel="icon" href="data:," />
+    <link rel="sitemap" href="/sitemap-index.xml" />
+    <title>Conversation search</title>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="header-nav">
+          <p class="eyebrow">CONVERSATION SEARCH</p>
+          <nav aria-label="Main navigation">
+            <a class="docs-link" href="/transcripts">Sample transcripts</a>
+            <a class="docs-link" href="/docs">API documentation</a>
+          </nav>
+        </div>
+        <h1>Find it in your conversations.</h1>
+        <p class="intro">Upload a transcript, then ask what you’re looking for.</p>
+      </header>
+
+      <section class="access" aria-label="API access">
+        <label for="token">API token</label>
+        <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Enter your API token" aria-describedby="token-help" />
+        <p id="token-help" class="hint">Used for both forms. Kept only on this page and cleared when you reload.</p>
+      </section>
+
+      <div class="forms">
+        <section class="panel" aria-labelledby="upload-title">
+          <p class="eyebrow">01 / ADD A CONVERSATION</p>
+          <h2 id="upload-title">Upload a transcript</h2>
+          <form id="upload-form">
+            <label for="transcript">Transcript file</label>
+            <input id="transcript" type="file" accept=".txt,text/plain" required aria-describedby="file-help" />
+            <p id="file-help" class="hint">Plain UTF-8 text, up to 64 MiB. Keep speaker labels and timestamps.</p>
+            <label for="source">Conversation name <span class="optional">(optional)</span></label>
+            <input id="source" type="text" maxlength="256" placeholder="Defaults to the file name" />
+            <button id="upload-button" type="submit">Upload transcript <span aria-hidden="true">↑</span></button>
+          </form>
+          <p id="upload-status" class="status" role="status" aria-live="polite">Indexing starts automatically when your upload finishes.</p>
+          <details id="upload-details" hidden>
+            <summary>Processing details</summary>
+            <ul id="upload-actions" class="hint"></ul>
+          </details>
+          <button id="check-status" class="secondary" type="button" hidden>Check indexing status</button>
+        </section>
+
+        <section class="panel" aria-labelledby="search-title">
+          <p class="eyebrow">02 / QUERY YOUR CONVERSATIONS</p>
+          <h2 id="search-title">Search conversations</h2>
+          <form id="search-form">
+            <label for="query">What are you looking for?</label>
+            <textarea id="query" rows="5" maxlength="4096" required placeholder="Why did we choose SQLite?"></textarea>
+            <div class="query-options">
+              <div>
+                <label for="response-type">Response</label>
+                <select id="response-type" aria-describedby="response-help">
+                  <option value="passages">Matching passages</option>
+                  <option value="answer">Natural-language answer</option>
+                  <option value="transcript">Full transcript</option>
+                  <option value="all">All three</option>
+                </select>
+              </div>
+              <div>
+                <label for="search-mode">Search mode</label>
+                <select id="search-mode" aria-describedby="mode-help">
+                  <option value="hybrid">Hybrid</option>
+                  <option value="semantic">Semantic</option>
+                  <option value="keyword">Keyword (BM25)</option>
+                </select>
+              </div>
+            </div>
+            <p id="response-help" class="hint">Read matching passages, generate a cited answer, or open the full conversation behind the best match.</p>
+            <p id="mode-help" class="hint">Hybrid combines meaning and keywords. Semantic searches by meaning; keyword searches for matching terms.</p>
+            <button id="search-button" type="submit">Run query <span aria-hidden="true">→</span></button>
+          </form>
+          <p id="search-status" class="status" role="status" aria-live="polite">Your results will appear below. Generated answers may take longer.</p>
+        </section>
+      </div>
+
+      <section id="results-section" aria-labelledby="results-title" hidden>
+        <h2 id="results-title">Query results</h2>
+        <div id="results"></div>
+      </section>
+      <noscript><p>Enable JavaScript to upload transcripts and search conversations.</p></noscript>
+      <footer>Conversation search</footer>
+    </main>
+    <script>
+      import "../scripts/app";
+    </script>
+  </body>
+</html>
+
+<style is:global>
+  :root { font-family: system-ui, sans-serif; color: #24352f; background: #f6f7f3; color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { max-width: 1040px; margin: auto; padding: 56px 24px 24px; }
+  header { margin-bottom: 32px; }
+  .header-nav { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 24px; }
+  .header-nav .eyebrow { margin: 0; }
+  .header-nav nav { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+  .docs-link { display: inline-flex; align-items: center; min-height: 44px; color: #245c43; font-size: .85rem; font-weight: 600; text-underline-offset: 4px; }
+  .docs-link:hover { color: #194b34; }
+  .eyebrow { font-size: .72rem; font-weight: 700; letter-spacing: .13em; color: #5c7165; }
+  h1 { font-size: clamp(2rem, 4vw, 3rem); line-height: 1.12; letter-spacing: -.04em; margin: 18px 0 12px; }
+  h2 { font-size: 1.35rem; letter-spacing: -.025em; margin: 12px 0 24px; }
+  p { line-height: 1.6; }
+  .intro { color: #617067; }
+  .access { max-width: 480px; margin-bottom: 32px; }
+  .forms { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+  .panel { background: white; border: 1px solid #dbe1d9; border-radius: 14px; padding: 28px; }
+  .panel > .eyebrow { margin-top: 0; }
+  label { display: block; font-size: .85rem; font-weight: 600; margin: 18px 0 8px; }
+  input, textarea, select, button { font: inherit; }
+  input, textarea, select { width: 100%; background: #fff; color: inherit; border: 1px solid #bdc9bf; border-radius: 7px; padding: 11px 12px; }
+  .query-options { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  select { font-size: .85rem; }
+  input[type="file"] { font-size: .8rem; padding: 12px 8px; }
+  input::file-selector-button { border: 0; border-radius: 4px; background: #eaf0e9; padding: 7px; margin-right: 8px; color: #24352f; }
+  textarea { resize: vertical; min-height: 140px; }
+  :focus-visible { outline: 3px solid #88bca3; outline-offset: 3px; }
+  .hint, .optional { font-size: .78rem; color: #657368; font-weight: 400; }
+  .hint { margin: 8px 0 0; }
+  button { cursor: pointer; border: 0; background: #245c43; color: white; padding: 13px 16px; border-radius: 7px; font-size: .86rem; font-weight: 600; }
+  form button { width: 100%; margin-top: 24px; display: flex; justify-content: space-between; gap: 8px; }
+  button:hover { background: #194b34; }
+  button:disabled { cursor: wait; opacity: .6; }
+  .secondary { background: #eaf0e9; color: #245c43; padding: 9px 12px; }
+  .secondary:hover { background: #dce8dc; }
+  .status { font-size: .82rem; margin-bottom: 0; }
+  .status[data-error="true"] { color: #a02f26; }
+  #check-status { margin-top: 12px; }
+  #results-section { margin-top: 36px; }
+  #results { list-style: none; margin: 0; padding: 0; display: grid; gap: 16px; }
+  .result { background: white; border: 1px solid #dbe1d9; border-radius: 10px; padding: 24px; }
+  .result h3, .result h4 { font-size: 1rem; margin: 0 0 8px; overflow-wrap: anywhere; }
+  .result .meta { font-size: .75rem; color: #657368; }
+  .result .passage { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 0; font-size: .9rem; }
+  .response h3 { margin: 0 0 12px; }
+  .response ol { list-style: none; padding: 0; display: grid; gap: 12px; }
+  .answer, .transcript-preview { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+  .transcript-preview { max-height: 480px; overflow: auto; font-family: inherit; font-size: .9rem; border: 1px solid #dbe1d9; border-radius: 7px; padding: 16px; }
+  .download { display: inline-block; color: #245c43; font-weight: 600; margin: 12px 0; }
+  .response-error { color: #a02f26; }
+  footer { color: #657368; font-size: .75rem; margin-top: 36px; }
+  [hidden] { display: none !important; }
+  @media (max-width: 680px) { main { padding: 32px 18px 20px; } .forms, .query-options { grid-template-columns: 1fr; } .panel { padding: 22px; } }
+</style>

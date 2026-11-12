@@ -1,0 +1,43 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1124 / FLAG-MOBILE-19
+Incident date: 2026-11-24. Review date: 2026-11-25, 13:00–13:50 UTC.
+Participants: Maya Chen (engineering lead), Jules Park (frontend and mobile), Leo Martins (backend), Priya Raman (SRE), Sam Okafor (QA), Ana Costa (customer support).
+Dataset notice: This is a fictional conversation created for search and retrieval testing. Release versions, device statistics, and organization names are invented. Times are UTC.
+
+[13:00] Maya: This is FLAG-MOBILE-19, the task-list failures after enabling the grouped-workflow feature yesterday. The incident ran from 16:10 to 16:34 on November 24. Desktop browsers were mostly unaffected, which delayed recognition that a server-side flag could break installed mobile clients. We recovered by disabling the server response change, not by waiting for customers to update their phones.
+
+[13:02] Ana: We confirmed 904 failed task-list loads across 227 mobile sessions. The affected clients were mobile versions 2.8 and 2.9. Version 3.0 handled the new response shape. Most complaints came from operations teams using managed devices whose updates happen weekly. Telling them to install the latest version immediately was not a realistic mitigation, and the server had not announced a minimum-version requirement.
+
+[13:04] Jules: The old API represented task status as a string, such as 'open'. The new grouped-workflow path represented status as an object containing code and label. We changed the shape of an existing field rather than adding a new field. The latest web and mobile clients understood both forms, but mobile 2.8 and 2.9 decoded status as a string and failed the entire list when they encountered an object.
+
+[13:06] Leo: The rollout flag was evaluated by organization. Ten percent of organizations were included initially, and every member of an included organization received the new server response regardless of client capability. We assumed the UI flag would prevent older clients from using the feature. But the response shape changed on the ordinary task-list endpoint before the user opened the new workflow interface.
+
+[13:08] Priya: The aggregate server error rate remained normal because the API returned HTTP 200 with valid JSON. The failure happened during client decoding. Our server dashboard therefore showed a successful rollout while mobile telemetry showed decode failures. We need client success signals as a release gate for contracts consumed by installed applications. HTTP success is not proof that a client can interpret the payload.
+
+[13:10] Sam: We had a contract test against the newest generated client. It validated the new schema because the client generator and server schema changed together. That is almost a self-confirming test. The missing check was replaying responses against supported older decoders. Mobile versions 2.8 and 2.9 were still officially supported, so those contracts should have been part of the rollout decision.
+
+[13:12] Maya: Someone suggested changing the rollout from ten percent to one percent after the first report. Would that have fixed the issue for affected users? I think it would merely have reduced exposure while leaving a known incompatible contract active. Let's record why we chose to disable the response change entirely instead.
+
+[13:14] Jules: Exactly. A smaller random cohort does not make the response compatible. We disabled the flag at 16:27, but the edge configuration cache kept the old value on some instances for another seven minutes. All observed clients recovered by 16:34. We kept the new UI code deployed but unreachable through the server feature switch. Rolling back only the web bundle would not have changed the response seen by old mobile apps.
+
+[13:16] Leo: The accepted repair keeps status as a string on the existing endpoint and adds optional statusDetails for clients that want the code-and-label object. Older clients ignore the new field. We'll require an explicit capability, grouped_status_v1, before sending any future response that relies on the new interpretation. Absence of that capability means the old contract, not an optimistic guess based on user agent text.
+
+[13:19] Sam: We also need to distinguish capability declaration from authorization. A client can announce that it understands grouped_status_v1, but that does not grant it access to an organization's tasks. We should evaluate permissions as usual, then choose a compatible representation. Tests should show that adding the capability header cannot bypass the permission checks from the cache-isolation repair.
+
+[13:22] Priya: The kill switch needs a faster propagation path. The normal feature configuration can tolerate a five-minute cache, but incident shutdown must override it. We'll make the emergency disable flag a separately checked value with a maximum sixty-second propagation target. We will measure that end to end across regions instead of assuming the configuration write acknowledgment means every instance has applied it.
+
+[13:25] Ana: Customer impact did not include lost task edits in our reconciliation. A few users could open a previously cached task and submit an edit, but the refreshed list then failed to decode. We should say task lists were unavailable to affected older mobile clients. We should not claim every mobile action failed or that desktop users had the same issue.
+
+[13:28] Maya: What was the sequence from detection to mitigation? The first mobile error was at 16:10. Support opened a ticket at 16:16. The release owner correlated the issue with the feature flag at 16:22. We disabled the flag at 16:27 and saw recovery at 16:34. That seven-minute tail is a separate propagation gap, not time spent deciding whether to turn the feature off.
+
+[13:31] Jules: For future rollout, we will first enable the additive response for internal accounts, then for clients advertising the capability, then increase the organization cohort. Each stage needs mobile decode-success metrics and task-list completion, not just backend latency. We will retain a compatibility fixture for mobile 2.8 until the published support window ends. Updating the fixture because the new schema changed would defeat its purpose.
+
+[13:34] Sam: The matrix will cover 2.8, 2.9, and 3.0 decoders, with and without the optional field, and with unknown future status codes. Old clients should still parse the list even if they display a fallback label for a new code. That is a separate forward-compatibility concern from changing a string into an object, but the same incident gives us a useful place to test both.
+
+[13:37] Maya: Actions: FLAG-131, Leo, preserve the status string and add optional statusDetails, due November 27. FLAG-132, Jules, define grouped_status_v1 capability handling and old-client fallbacks, due November 28. FLAG-133, Sam, supported-client contract matrix, due November 28. FLAG-134, Priya, emergency-disable propagation within sixty seconds, due November 30. The feature remains off until the compatibility checks pass.
+
+[13:40] Nora, via written note read by Maya: CACHE-SCOPE-06's response cache was re-enabled on November 23 only after the scoped-key, current-authorization, and new-namespace checks passed. That does not approve caching representation variants under the same key. If response format depends on capability, capability must be part of the representation cache key or the cache must store a representation-independent form.
+
+[13:43] Leo: I'll incorporate that into FLAG-131. Organization scope alone is insufficient when users in the same organization have different permissions or clients understand different shapes. Permission scope determines what data may be returned. Capability determines how permitted data is represented. Those are separate dimensions, and neither should silently replace the other in the cache key.
+
+[13:47] Maya: Final finding: an organization-level flag changed an existing status field from string to object for supported old mobile clients. The server returned 200, but mobile decoders failed. Preserve the old field, add optional details, gate new interpretation on explicit capability, and verify kill-switch propagation. Do not describe the incident as a mobile app-store outage or solve it by requiring every customer to upgrade during an incident.

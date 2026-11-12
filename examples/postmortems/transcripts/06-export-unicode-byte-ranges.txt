@@ -1,0 +1,43 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1112 / EXPORT-UTF8-09
+Incident date: 2026-11-12. Review date: 2026-11-13, 14:00–14:51 UTC.
+Participants: Maya Chen (engineering lead), Leo Martins (backend), Jules Park (frontend), Theo Bell (data platform), Ana Costa (customer support), Sam Okafor (QA).
+Dataset notice: This is a fictional conversation created for search and retrieval testing. International text is intentional test content. Times are UTC.
+
+[14:00] Maya: Today's incident is EXPORT-UTF8-09. Some evidence exports displayed a truncated or unrelated portion of a transcript when users opened a cited passage. Search itself found the correct passage text. The error occurred when the export service fetched the corresponding byte range from the original file. The affected release went live at 09:20 on November 12 and was rolled back at 12:05.
+
+[14:02] Ana: We identified 68 affected exports across seventeen organizations. That count includes exports with at least one incorrect range, not 68 corrupted original transcripts. The originals remained intact. Eleven exports were downloaded before we disabled the range preview. We notified those customers to regenerate their export. The other 57 were generated but never downloaded, according to our access records.
+
+[14:04] Leo: The exporter treated startByte and endByte as JavaScript string indexes. It decoded the original into a string, sliced with those byte offsets, and encoded the result again. JavaScript indexes count UTF-16 code units, while our references count UTF-8 bytes. ASCII-only examples happened to work. Accented characters and emoji caused the slice to drift, sometimes into the next speaker turn.
+
+[14:06] Jules: There was also an end-boundary error in the range header path. Our reference endByte is exclusive, but HTTP byte ranges use an inclusive last byte. If a passage reference says startByte 120 and endByte 180, the request must ask for bytes 120 through 179. One implementation asked for byte 180 too. That extra byte was especially visible when it was the beginning of a multibyte character.
+
+[14:08] Sam: The smallest reproduction uses the phrase 'café São Paulo 🌱'. The same phrase appears in our restore canary, which is why support recognized it. A longer case contains 'João: revisão concluída', 'München', '東京', and an em dash. Those aren't decorative additions; they make byte offsets diverge from character indexes at different rates and reveal assumptions that an English-only fixture cannot exercise.
+
+[14:10] Theo: Did our chunker compute incorrect offsets, or did the exporter misread correct ones? I checked twelve affected passages against raw object bytes and found the references correct. Their stored passage text matched the exact byte slices. That matters because reindexing would not repair an exporter that interprets a valid reference incorrectly. We should not regenerate embeddings as a response to a presentation bug.
+
+[14:12] Leo: Correct. The chunker was not the source of the bad ranges. The exporter also normalized CRLF to LF before slicing in one path, which shifted every later offset even for ASCII text. So the permanent rule is stronger than 'use a Unicode-aware string library'. We must preserve original bytes and slice bytes before decoding. No newline normalization, trimming, or Unicode normalization is allowed between reference creation and range retrieval.
+
+[14:15] Ana: The first support report said the answer had hallucinated a quote. In that particular export, the answer cited the correct passage, but the downloadable evidence showed text from a different turn. To the customer, that distinction doesn't restore trust by itself. We need the regenerated export to include the correct evidence and explain that the original transcript was preserved throughout.
+
+[14:17] Maya: What did we do during mitigation? We should separate disabling the broken preview from disabling search or answers. I remember someone asking to turn off all retrieval because the evidence looked wrong, and we chose a narrower intervention after comparing raw bytes.
+
+[14:19] Jules: At 11:18 we disabled the export's range preview and kept the already-stored passage text visible with a warning that the export needed regeneration. At 11:32 we paused new downloadable evidence bundles. Search and answer generation stayed available. At 12:05 we rolled back the exporter. We re-enabled exports at 13:10 after checking the international-text cases against raw byte slices.
+
+[14:21] Sam: We verified the repair with LF, CRLF, a leading byte-order mark, accented Latin text, Japanese text, and emoji outside the basic multilingual plane. We also checked a passage that ends immediately before an emoji. The test compares bytes from the source object with bytes reconstructed from the exported passage. It doesn't merely assert that the output contains the word São, because a shifted range might still contain it.
+
+[14:24] Leo: The accepted range convention remains UTF-8 bytes, start-inclusive and end-exclusive. We'll give the field names explicit type wrappers in the exporter so a string index can't casually be passed as a byte offset. For the HTTP request, we calculate endByte minus one. Empty ranges are rejected. We verify the original object's ETag before trusting a stored range, because correct offsets against changed bytes are still wrong.
+
+[14:27] Theo: For legacy passages without original-file references, we will return the stored passage text but mark original-range export unavailable. We will not invent offsets by searching for the passage string in the file; repeated text can occur more than once. Reuploading the original through the current ingestion path is the supported way to obtain references. A guessed range would create evidence that looks precise without being reliable.
+
+[14:30] Maya: There was a proposal to normalize all future uploads to LF and remove accents before indexing. That is rejected. Search normalization can exist in a derived keyword index, but the source transcript must remain byte-preserved. Removing accents would also destroy the exact verification phrase and make downloads differ from what the user uploaded. The fix belongs in offset handling, not destructive rewriting of the source.
+
+[14:33] Ana: I will tell affected customers that 68 exports needed regeneration, with eleven known downloads. I won't say 'all multilingual transcripts were broken', since an export could still be correct if its selected range preceded the first non-ASCII character. Conversely, an English passage later in a multilingual file could be shifted because earlier characters changed the byte-to-index relationship.
+
+[14:36] Sam: That is a useful retrieval test too. Ask why an English quote was wrong even though it contained no accented characters. The answer should mention non-ASCII text or normalized line endings earlier in the original, not assume the quoted words themselves caused the offset mismatch. I'll preserve that scenario in the regression fixture so we test causality rather than just special characters in the selected span.
+
+[14:39] Maya: Actions: EXP-71, Leo, byte-based slicing and explicit range types, due November 16. EXP-72, Jules, consistent export warnings and regeneration flow, due November 17. EXP-73, Sam, byte-equality fixtures covering newline and Unicode variants, due November 16. EXP-74, Ana, notify the eleven download recipients and track replacement delivery by November 16. The rollback is complete; these follow-ups remain open today.
+
+[14:42] Theo: Please keep this separate from SEARCH-GAP-08. There we skipped derived passages because a checkpoint advanced too early. Here the passage and its reference existed, but a consumer misinterpreted the reference. Both caused untrustworthy retrieval experiences, but one needs durable indexing state and the other needs exact byte semantics. A generic 'search bug' label would make future debugging harder.
+
+[14:48] Maya: Final decision: preserve original UTF-8 bytes, use half-open byte ranges internally, convert correctly to inclusive HTTP ranges, and validate against the original ETag. The expected canary remains café São Paulo 🌱, exactly as written. We have no evidence that the original transcript objects were corrupted or that the search model selected the wrong passage in this incident.

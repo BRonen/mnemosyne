@@ -1,0 +1,43 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1117 / CACHE-SCOPE-06
+Incident date: 2026-11-17. Review date: 2026-11-18, 15:00–15:55 UTC.
+Participants: Maya Chen (engineering lead), Nora Haddad (security), Leo Martins (backend), Priya Raman (SRE), Theo Bell (data platform), Ana Costa (customer support), Sam Okafor (QA).
+Dataset notice: This is a fictional security-incident conversation for retrieval testing. No real organizations or confidential records are described. Times are UTC.
+
+[15:00] Maya: This is CACHE-SCOPE-06, the search-result cache isolation incident on November 17. The affected cache was enabled at 09:00 and disabled globally at 09:37. We are treating it as a confidentiality incident even though full transcript downloads remained authorization-protected. A limited disclosure is still a disclosure. Let's distinguish what was exposed, what we checked, and what remains uncertain.
+
+[15:02] Nora: We confirmed 23 cross-organization search responses involving six organizations. Those responses contained project titles and result snippets from another organization. They did not contain the full original transcript files. Twenty-three is the number of responses supported by retained request traces, not a mathematical guarantee that no additional response escaped observation. We found no evidence of successful unauthorized original-file downloads.
+
+[15:04] Leo: The cache key included normalized query text, search mode, topK, and the index generation. It omitted organization ID and permission scope. On a miss, the database query applied the correct organization filter. On a hit, we returned the cached hydrated response directly. So the uncached query was properly scoped, but a later caller could receive a response computed for another organization.
+
+[15:06] Theo: We first suspected vector metadata filters because the symptom was a cross-tenant search result. The raw vector queries in the trace were correctly filtered. The bad requests never reached the vector service at all; they were cache hits. This is why replaying the same request with the cache bypassed appeared to fix the incident and initially made the report look intermittent.
+
+[15:08] Priya: The cache TTL was five minutes. That limited the lifetime of an individual entry but did not make the design safe. Popular queries refreshed entries continuously, and any cross-organization hit within five minutes was already unacceptable. Reducing the TTL to thirty seconds was suggested during mitigation. We rejected that as a permanent fix and disabled the response cache entirely at 09:37.
+
+[15:10] Ana: The first report came from Larch Studio at 09:14. They searched 'release checklist' and saw a project title they didn't recognize. They did not click a full transcript link. We asked them to stop sharing the screenshot broadly and provided a direct contact for the incident. Our notification must name the categories of data involved without copying another organization's snippet into the notification itself.
+
+[15:12] Nora: We invalidated all response-cache entries at 09:39 and preserved the relevant access and cache-key logs under the incident process. We did not ask support to download customer transcripts for investigation. The retained metadata and sampled response records were enough to identify the confirmed exposures. Any future analysis requiring content needs a defined purpose and limited access, not a general debugging collection.
+
+[15:15] Sam: Our cache test used two users from the same organization with identical permissions. It proved a hit was reusable, but not that it was reusable only for the right principal scope. We need separate organizations with the same query and different documents. Within one organization, we also need a restricted project and a user who loses access while a cached result still exists.
+
+[15:18] Leo: The accepted response-cache key will include organization ID, a digest of the caller's effective permission scope, permission revision, query text, mode, topK, minScore, and index generation. The threshold was also missing, which could return a result set for the wrong cutoff, though that wasn't the confidentiality cause. We will encode fields structurally rather than concatenate ambiguous strings with separators.
+
+[15:21] Nora: Key completeness is necessary but isn't our only guard. Before returning hydrated passages, we will perform authorization checks against the current scope. Permission changes must invalidate or version cached data, and a stale scope must fail closed. The cache is an optimization. It must not become an independent authority that can grant access because some earlier caller had permission.
+
+[15:24] Theo: Can we still share query embeddings across organizations? An embedding of the same query is independent of which documents someone can access, while a hydrated result contains organization-specific content. Those caches have different isolation needs. We should not use the response-cache incident to claim every shared computational artifact is equivalent, but we do need to consider query privacy and cache logging separately.
+
+[15:27] Nora: For this repair, only the hydrated response cache remains disabled. We will review the embedding cache separately before changing its policy. Do not write that shared embeddings were approved permanently in this meeting; they were explicitly left for a follow-up assessment. The decision today is about preventing content-bearing search responses from crossing authorization boundaries.
+
+[15:30] Priya: We'll add a kill switch that bypasses cache reads and writes without a full deployment. Yesterday we had a read bypass but writers continued populating unsafe entries until the rollback completed. The new switch must be one evaluated policy for both paths. Re-enabling the cache requires a new namespace so old entries cannot become reachable after the code fix.
+
+[15:33] Maya: The re-enable criteria are explicit: isolation tests pass across organizations and permission changes; a new cache namespace is deployed; current authorization is checked before return; security reviews the key structure; and monitoring verifies the effective scope digest on cache hits. Until then the cache stays off. Higher latency is acceptable while we restore a correct trust boundary.
+
+[15:36] Ana: Customer notifications are being prepared for all six confirmed organizations, with the relevant exposure direction for each. Some had their snippets exposed, some received another organization's result, and the sets overlap. We should not assume all six experienced both. The legal and contractual notification assessment is still in progress; this call does not record a final regulatory determination.
+
+[15:39] Sam: My negative tests will include identical queries across tenants, two roles in one tenant, a permission revocation between requests, different minScore values, and delimiter-like characters in IDs. I'll inspect returned passage IDs and source organizations, not just the cache key string. A perfect-looking key test can still pass while a route accidentally bypasses the authorization check on a hit.
+
+[15:42] Maya: Actions: CACHE-101, Leo, structured scoped keys and new namespace, due November 20. CACHE-102, Nora and Theo, return-path authorization and permission-revision review, due November 21. CACHE-103, Sam, isolation and revocation tests, due November 21. CACHE-104, Priya, unified cache kill switch, due November 19. Ana owns customer notification tracking, with the first notices today after review.
+
+[15:46] Leo: We considered caching only passage IDs, then fetching authorized content on every hit. That reduces the amount of sensitive material in the cache but still needs scoping and permission checks, and could leak ranking or existence through inconsistent responses. We'll evaluate it later. It is not a substitute for the accepted scoped-key and current-authorization design.
+
+[15:52] Maya: Final finding: the missing organization and permission scope in the response-cache key bypassed otherwise correct retrieval filters. Confirmed impact is 23 responses across six organizations, exposing titles and snippets, with no evidence of unauthorized full-transcript downloads. The response cache remains disabled at the end of this review. Don't confuse that status with completed remediation or approval to turn it back on.

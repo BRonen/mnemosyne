@@ -1,0 +1,43 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1108 / RESTORE-DRILL-04
+Exercise date: 2026-11-08. Review date: 2026-11-09, 16:00–16:49 UTC.
+Participants: Maya Chen (engineering lead), Priya Raman (SRE), Theo Bell (data platform), Nora Haddad (security), Leo Martins (backend), Sam Okafor (QA).
+Dataset notice: This is a fictional conversation created for search and retrieval testing. This call describes a recovery exercise, not a real production loss. Times are UTC.
+
+[16:00] Maya: We are reviewing RESTORE-DRILL-04, Sunday's failed recovery exercise. There was no customer outage and no production data loss. We treated it as a severity-three readiness incident because we missed our recovery target. The goal was to rebuild an isolated project database and verify attachments from the latest scheduled backup, without using the live database as a shortcut.
+
+[16:02] Priya: The exercise started at 14:00 on November 8. A validated database was available at 15:32, so measured recovery time was ninety-two minutes. Our recovery-time objective is sixty minutes. The newest scheduled backup was from 03:00 that day, eleven hours before the exercise began. That fell within our twenty-four-hour recovery-point objective. The readiness failure was recovery duration, not backup age.
+
+[16:04] Theo: Let me repeat the policy because three different numbers are circulating. The accepted production schedule at this review is daily backups at 03:00 UTC, retained for fourteen days. The proposal for hourly snapshots was not approved. We did not change the retention to thirty days during the exercise. Thirty days appears in the payment idempotency discussion, which is a completely different record lifecycle.
+
+[16:06] Nora: The restore runner defaulted to the eu-west recovery environment, but this backup belonged to the us-east dataset and was encrypted with its corresponding key. The runner had permission to enumerate backup metadata, which made the first step look successful. It did not have permission to decrypt the selected object with the required regional key. The error was RESTORE_KEY_REGION_MISMATCH, not a missing backup file.
+
+[16:08] Leo: Was that a missing permission we should simply add? If the runner can list both regions, it seems tempting to give it both decryption keys and move on. That would make the exercise pass but might also erase a useful isolation boundary. I want the chosen fix to make region selection explicit rather than broaden every runner's access.
+
+[16:10] Nora: Correct. We rejected granting every restore runner access to all regional keys. The backup manifest should declare the dataset region and key identifier. The orchestrator must choose a runner with the matching region and scoped role, then fail before downloading if those values disagree. We are fixing routing and validation. We are not weakening regional key separation to accommodate an ambiguous default.
+
+[16:12] Sam: The misleading part was our preflight check. It verified that an object existed and that the runner could read its metadata. It never decrypted a small encrypted payload with the same key and identity as the actual restore. The test looked green because it exercised a less privileged operation. I'll replace it with a real decryption preflight against a harmless canary object for each dataset region.
+
+[16:14] Priya: Timeline: 14:00 start, 14:07 metadata discovery complete, 14:12 first decryption failure, 14:26 wrong-region diagnosis, 14:41 correctly scoped runner ready, 15:09 database restored, 15:32 application and attachment checks complete. The twenty-three minutes between database restore and validation count toward recovery. A database accepting connections is not the same as users being able to read their projects correctly.
+
+[16:17] Theo: We also discovered that the restore command defaulted to the newest object by filename sorting. That happened to select the right backup this time, but it is brittle. The manifest has an explicit completed_at timestamp and checksum. We will choose the newest completed manifest in the requested dataset, verify its checksum, and refuse partially uploaded backups. An upload start timestamp is not a completion guarantee.
+
+[16:20] Maya: Which checks established that the restored data was usable? I don't want our next drill to end when a row count matches if the text encoding or attachment references are wrong. The search incident reminded us that counts can look right while particular passages are missing. We should be precise about what the recovery acceptance test actually covers.
+
+[16:22] Sam: We compared project and note counts, sampled ten note histories, fetched twenty attachment objects, and checked one international-text record. The canary note is exactly 'café São Paulo 🌱'. We checked its UTF-8 bytes, not just whether the browser displayed something plausible. All those checks passed after the correct runner was selected. We have not yet exercised a full recovery while the primary region is unavailable.
+
+[16:24] Priya: That last limitation matters. The drill used an isolated target, but the primary region was still online. Our next exercise needs to prove that the recovery role and manifests can be reached without depending on the region we pretend has failed. We will document every cross-region dependency first, because blindly blocking traffic in production would create a different incident rather than a useful test.
+
+[16:27] Theo: For cadence, I propose a full automated restore every Wednesday at 04:00 UTC into a disposable environment. That is one hour after the daily backup starts, but the job must wait for a completed manifest rather than assume completion by the clock. It should verify the dataset, run the acceptance checks, and delete the temporary environment after recording results.
+
+[16:29] Maya: Approved: weekly full restore verification on Wednesdays at 04:00 UTC, with completion-state gating. Keep daily backups at 03:00 UTC and fourteen-day retention for now. We will revisit retention if there is evidence that delayed corruption can exceed fourteen days, but that is not an approved policy change today. Any future review must state its effective date so the history remains unambiguous.
+
+[16:32] Nora: Logs should contain the dataset region, selected runner region, manifest ID, and key identifier, but never decrypted note content or key material. The canary phrase is intentionally nonsensitive test content. It is not a password, recovery secret, or customer identifier. We can include it in the drill report without creating a sensitive-data exception.
+
+[16:35] Leo: Action RST-31 is mine: require region and manifest identifiers in the restore command and remove the implicit region fallback by November 12. RST-32 is Nora's: implement the scoped decryption preflight by November 13. RST-33 is Priya's: schedule the Wednesday recovery job by November 18. Sam owns RST-34, the application-level acceptance checklist, due November 13.
+
+[16:38] Sam: I'll add a negative test where the backup is valid but the runner is in the wrong region. The expected outcome is an immediate explanatory failure, before bulk download. Another test presents a newer incomplete backup and an older completed one. We should select the completed one and report its age, rather than choose an unusable object because its name sorts later.
+
+[16:41] Theo: Someone asked whether a shorter backup interval would have fixed the ninety-two-minute restore. It would not. Hourly backups might reduce potential data age, but they would still be encrypted under the regional key and routed incorrectly. Recovery-point and recovery-time objectives measure different things. We can improve one while still failing the other, which is exactly what this drill illustrates.
+
+[16:46] Maya: Final record: this was a readiness exercise, not a customer outage. We met the twenty-four-hour recovery-point objective with an eleven-hour-old backup, but missed the sixty-minute recovery-time objective at ninety-two minutes. Fix region selection and preflight, add weekly restore verification, and keep the current daily 03:00 UTC, fourteen-day policy until a later explicit decision supersedes it.

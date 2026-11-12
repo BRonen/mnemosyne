@@ -1,0 +1,101 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mnemosyne",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-09",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "query.bronen.dev", "custom_domain": true }],
+  "assets": {
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/docs",
+      "/openapi.json",
+      "/uploads",
+      "/uploads/*",
+      "/search",
+      "/search/*",
+      "/indexes",
+      "/indexes/*",
+      "/indexing",
+      "/indexing/*",
+    ],
+  },
+  "upload_source_maps": true,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+  },
+  "secrets": {
+    "required": ["API_TOKEN"],
+  },
+  "triggers": { "crons": [] },
+  "durable_objects": {
+    "bindings": [{ "name": "TRANSCRIPT_JOBS", "class_name": "TranscriptProcessor" }],
+  },
+  "migrations": [
+    { "tag": "v1-transcript-processor", "new_sqlite_classes": ["TranscriptProcessor"] },
+  ],
+  "ai": {
+    "binding": "AI",
+  },
+  "vectorize": [
+    {
+      "binding": "VECTORS",
+      "index_name": "mnemosyne",
+    },
+  ],
+  "r2_buckets": [
+    {
+      "binding": "DOCUMENTS",
+      "bucket_name": "mnemosyne",
+    },
+  ],
+  "d1_databases": [
+    {
+      "binding": "KEYWORDS",
+      "database_name": "mnemosyne-keywords",
+      "migrations_dir": "migrations",
+      "database_id": "f52c3881-a4d3-4ab2-8dc1-2042120d435f",
+    },
+  ],
+  "env": {
+    "development": {
+      "routes": [],
+      "secrets": {
+        "required": ["API_TOKEN"],
+      },
+      "triggers": { "crons": [] },
+      "durable_objects": {
+        "bindings": [{ "name": "TRANSCRIPT_JOBS", "class_name": "TranscriptProcessor" }],
+      },
+      "ai": {
+        "binding": "AI",
+        "remote": true,
+      },
+      "vectorize": [
+        {
+          "binding": "VECTORS",
+          "index_name": "mnemosyne-dev",
+          "remote": true,
+        },
+      ],
+      "r2_buckets": [
+        {
+          "binding": "DOCUMENTS",
+          "bucket_name": "mnemosyne-dev",
+          "remote": true,
+        },
+      ],
+      "d1_databases": [
+        {
+          "binding": "KEYWORDS",
+          "database_name": "mnemosyne-keywords-dev",
+          "migrations_dir": "migrations",
+          "remote": true,
+        },
+      ],
+    },
+  },
+}

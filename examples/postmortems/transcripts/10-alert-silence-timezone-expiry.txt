@@ -1,0 +1,41 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1121 / ALERT-TZ-05
+Incident date: 2026-11-21. Review date: 2026-11-22, 17:00–17:48 UTC.
+Participants: Maya Chen (engineering lead), Priya Raman (SRE), Jules Park (frontend), Leo Martins (backend), Ana Costa (customer support), Sam Okafor (QA).
+Dataset notice: This is a fictional conversation created for search and retrieval testing. Dates, maintenance windows, and monitoring behavior are invented. Times are UTC except where an explicit local time is stated.
+
+[17:00] Maya: This is ALERT-TZ-05, the missed page during Saturday's storage-latency event. The latency event itself lasted from 15:08 to 15:42 on November 21. The issue under review is that an expired maintenance silence continued suppressing the service alert. Support detected the customer symptoms before on-call received a page. We need to review the timestamp conversion and why the suppression mechanism wasn't monitored independently.
+
+[17:02] Priya: Planned maintenance was from 09:00 to 11:00 in America/Sao_Paulo on November 21. For this date, that corresponds to 12:00 to 14:00 UTC. The operator selected those local times in the UI. The backend first converted them to UTC correctly, then a serialization helper applied the three-hour offset again to the end value. The stored expiry became 17:00 UTC instead of 14:00 UTC.
+
+[17:04] Jules: The UI preview displayed the user's original local selection, not the canonical values returned by the server. It therefore showed an end time of 11:00 local even though the server had stored 17:00 UTC, which is 14:00 local. The confirmation page looked correct and concealed the conversion error. We should render the persisted timestamp and its named timezone, not echo the form input as proof of what was saved.
+
+[17:06] Ana: At 15:19 UTC, Larch Studio reported attachments taking more than twenty seconds to open. Support escalated at 15:24. Priya declared the incident at 15:31, and the storage team restored normal latency at 15:42. The alert evaluation had detected the threshold breach at 15:10, but notification was suppressed. So detection logic worked; routing and suppression prevented the page from reaching a responder.
+
+[17:08] Maya: Let's be precise about the delay. The service symptom began at 15:08 and the incident was declared at 15:31, a twenty-three-minute gap. The alert would normally have paged at 15:10 after its evaluation window. That makes the missed-page delay twenty-one minutes relative to the expected page. We shouldn't mix those two intervals in the summary.
+
+[17:10] Sam: Was daylight saving involved? A few messages blamed a seasonal clock change because the error was three hours. The fixture currently uses a fixed offset rather than a named timezone, and I want to know which assumptions the regression test must cover. We shouldn't add a daylight-saving explanation unless it actually matches this date and conversion path.
+
+[17:12] Priya: Daylight saving was not the cause in this incident. The same three-hour offset was applied twice. We will still test dates around timezone transitions in regions that have them, because a fixed-offset implementation has other risks. But the November 21 failure in São Paulo is explained by duplicate conversion, not a clock moving that weekend.
+
+[17:14] Leo: The data model will store maintenance start and end as UTC instants. It will also retain the IANA timezone name for display and audit. The API should accept an unambiguous timestamp with offset or a local time plus named timezone, resolve it once, and return the canonical values. We will not pass a timezone-less string between layers and let each layer guess what it means.
+
+[17:17] Jules: On the confirmation screen, we'll show both forms: '11:00 America/Sao_Paulo — 14:00 UTC' for the end of this window. If the server's returned value differs from the intended window, the user can see it before activation. Ambiguous or nonexistent local times need an explicit choice or validation error, not silent adjustment. That's relevant for other regions even though it didn't cause this particular incident.
+
+[17:20] Priya: There's a second safeguard: an independent watchdog will inspect active silences every five minutes. It will page through a separate monitoring route if a silence outlives its approved canonical end or if its duration exceeds four hours without an approved exception. The watchdog cannot use the same service-level silence labels, or it would be suppressed by the problem it is supposed to detect.
+
+[17:23] Maya: We are not abolishing maintenance silences. They prevent expected maintenance noise from overwhelming responders. The decision is to scope them narrowly, give them explicit expiry, and monitor the suppression state. During the incident, we removed the specific stale silence at 15:33. We did not globally re-enable every suppressed alert across unrelated planned maintenance.
+
+[17:25] Ana: The impact report lists 412 slow attachment requests and 67 client timeouts. Those categories overlap because a request can be slow and then time out. We must not add them and claim 479 affected requests. There were no missing attachment objects in the reconciliation. The underlying storage latency had a separate provider case; this call does not establish its root cause.
+
+[17:28] Sam: I'll build tests from the persisted API response through the displayed confirmation, not just unit tests for a timezone library. One case is this exact 09:00–11:00 São Paulo window producing 12:00–14:00 UTC. Another crosses midnight. Another covers an ambiguous local time in a region with seasonal changes. The assertion includes the stored instant, displayed timezone, and watchdog expiry.
+
+[17:31] Leo: We should use a monotonic clock for elapsed-duration measurements inside a process, but that doesn't replace wall-clock instants for scheduled maintenance. Someone proposed storing only a duration, yet we still need an agreed start and end across restarts and services. We'll store canonical UTC timestamps and calculate remaining duration from those, with clock synchronization monitored separately.
+
+[17:34] Maya: Actions: ALRT-121, Leo, eliminate the second conversion and enforce unambiguous API timestamps, due November 24. ALRT-122, Jules, render server-confirmed local and UTC values, due November 25. ALRT-123, Priya, independent silence watchdog on a separate route, due November 25. ALRT-124, Sam, end-to-end timezone and expiry scenarios, due November 26.
+
+[17:37] Priya: We'll also review who can create broad silences. The operator in this case used the approved workflow, so the incident is not a permissions violation. The system accepted and displayed a reasonable request incorrectly. Restricting access more tightly would not repair duplicate conversion. We can improve auditability without framing an ordinary operator action as misconduct.
+
+[17:40] Ana: The customer message will describe delayed response caused by an alert suppression that lasted beyond the intended maintenance window. It won't say monitoring was entirely offline; evaluation and dashboards continued. It also won't blame São Paulo users or suggest their local clock was wrong. The server stored the wrong expiry after applying the offset twice.
+
+[17:45] Maya: Final decision: canonical UTC instants, named timezone retained for display, confirmation based on persisted values, and an independent five-minute silence watchdog. The intended end was 14:00 UTC; the incorrectly stored end was 17:00 UTC. Keep those numbers attached to their roles so a later answer doesn't repeat the erroneous expiry as our planned maintenance schedule.

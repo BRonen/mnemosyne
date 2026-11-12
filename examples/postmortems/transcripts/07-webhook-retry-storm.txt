@@ -1,0 +1,43 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1115 / HOOK-STORM-31
+Incident date: 2026-11-15. Review date: 2026-11-16, 10:00–10:52 UTC.
+Participants: Maya Chen (engineering lead), Priya Raman (SRE), Leo Martins (backend), Theo Bell (data platform), Ana Costa (customer support), Sam Okafor (QA).
+Dataset notice: This is a fictional conversation created for search and retrieval testing. Endpoints and delivery identifiers are synthetic. Times are UTC.
+
+[10:00] Maya: We're reviewing HOOK-STORM-31, the webhook backlog on November 15. A customer's endpoint began returning errors, and our delivery system turned that into a shared-service incident. The main impact window was 18:20 to 20:04. Healthy destinations received events late because one failing destination consumed most delivery capacity. We should focus on our isolation and retry behavior, not blame a customer for returning an error.
+
+[10:02] Ana: Cedar Works was the failing destination. Their deployment returned HTTP 503 for about forty minutes. We had 25,600 distinct logical webhook events delayed across forty-two organizations. The delivery system made 862,000 attempts during the incident. Those numbers are not interchangeable: attempts include retries of the same event. The longest delay to a healthy destination was seventy-one minutes.
+
+[10:04] Priya: All webhook deliveries shared a global queue with 128 worker slots. We had no per-destination concurrency cap. Cedar's requests spent ten seconds waiting for a response, then failed and returned to the front of the ready queue with a fixed five-second delay. Thousands of retries became eligible together. Healthy events were present, but workers repeatedly picked the synchronized failure wave.
+
+[10:06] Leo: The code called the delay exponential backoff, but an integer conversion reset the attempt number to zero after queue serialization. Every retry therefore used the first delay. Even without that bug, there was no jitter and no destination fairness. Fixing the counter alone would reduce the storm but would still let a sufficiently large failing tenant monopolize the shared pool.
+
+[10:08] Theo: We should distinguish queue partitioning from strict event ordering. Some customers assume events for a project arrive in order, but our current contract is at-least-once delivery without global ordering. Partitioning by destination can improve fairness without promising an order we don't enforce. Consumers should use event IDs and entity versions to handle duplicates and older updates arriving later.
+
+[10:10] Sam: The test suite had one failing webhook followed by one healthy webhook. That passes even with a fixed retry delay because the queue never gets saturated. The reproduction needs thousands of failing events, a realistic timeout, and a continuous stream to a healthy destination. Our success criterion should be a bound on healthy-destination latency, not simply eventual processing after the failing queue empties.
+
+[10:12] Maya: What was the mitigation sequence? I saw a proposal to delete Cedar's queue entries, then a later message saying we preserved them. We need the final decision recorded so someone doesn't use the deletion proposal as a future runbook. A late event is different from an event we knowingly discard.
+
+[10:14] Priya: At 18:27 the oldest-event alert fired. At 18:35 we declared the incident. At 18:46 we paused only Cedar's destination and moved its pending events to a deferred lane. We did not delete them. Healthy-destination lag fell below two minutes at 19:12. Cedar confirmed their repair at 19:05, and we resumed them at a controlled rate at 19:20. All delayed logical events had at least one successful delivery by 20:04.
+
+[10:17] Ana: There were no permanently lost events in the reconciliation. Some destinations received duplicates because an acknowledgment was lost after they processed an event. We cannot promise exactly-once delivery. The support note should say every logical event was eventually acknowledged at least once, and consumers may still see repeated delivery attempts with the same event ID.
+
+[10:19] Leo: The accepted concurrency limit is eight in-flight requests per destination, with the global cap remaining 128. We'll schedule destinations fairly rather than pulling all ready jobs from one undifferentiated queue. A destination that reaches its cap should not occupy a worker while waiting for a slot. The worker should take ready work from another destination.
+
+[10:22] Priya: The new retry schedule starts at thirty seconds, doubles on each failure, caps at one hour, and applies full jitter between zero and the calculated delay. We stop automatic attempts after twenty-four hours and move the event to a dead-letter queue for explicit replay. A valid Retry-After value can increase the delay within that retry window. It must not make us retry earlier than our own protection permits.
+
+[10:25] Sam: Please define which response codes retry. A 410 Gone should not hammer an endpoint for a day if the destination is intentionally retired. A 429 can be temporary, while an invalid signature report might mean our configuration is wrong. We need tests that distinguish these instead of using every non-200 response as an identical failure.
+
+[10:27] Leo: We'll retry timeouts, 429, and server-side 5xx responses. Most other 4xx responses are terminal and require configuration review, with the response category recorded. A 410 disables the destination and marks pending events for operator review. We will not follow redirects to arbitrary new hosts automatically. Redirect behavior is a separate destination-validation concern, not a retry trick.
+
+[10:30] Theo: Delivery identity is the stable pair destination_id and event_id. Replays preserve the event ID and original occurrence time, while each transport attempt gets its own attempt ID. That lets a consumer deduplicate the business event and lets us inspect each network attempt. PAY-IDEM-23 taught us why changing the business identity during retry defeats deduplication, even though webhooks aren't payment captures.
+
+[10:33] Ana: Cedar asked whether they should reject a duplicate with a 409. We should advise them to recognize an already processed event and return a successful acknowledgment when appropriate. Otherwise they turn a safely handled duplicate into another retry cycle. Our documentation needs an example that commits their business update and event-ID receipt together, because an in-memory set won't survive a process restart.
+
+[10:36] Maya: Actions: WH-91, Leo, preserve attempt count and implement jittered backoff, due November 18. WH-92, Priya, per-destination concurrency of eight and fair scheduling, due November 20. WH-93, Sam, saturated-destination isolation tests, due November 21. WH-94, Ana and Theo, replay and consumer-deduplication documentation, due November 19. None of those deadlines imply that customers should wait to fix their own failing endpoints.
+
+[10:39] Priya: We also need visibility by destination. Global throughput stayed high during the storm because workers were busy making failed attempts. A busy graph looked healthy. We'll expose unique events delivered, attempts per event, oldest pending event, and destination success rate separately. The global oldest-event alarm remains, but we will page on healthy destinations being starved rather than only on total queue depth.
+
+[10:42] Sam: I'll include a test where Cedar recovers halfway through the retry window and another where it stays unavailable beyond twenty-four hours. The first should drain without a synchronized burst. The second should leave inspectable dead-letter records with explicit replay controls. A test that merely sleeps until all retries finish would miss the fairness guarantee we actually care about.
+
+[10:46] Maya: Final record: 25,600 logical events were delayed; 862,000 transport attempts occurred; no logical event was permanently lost in the reconciliation. The permanent design is bounded per-destination concurrency, fair scheduling, stable event identity, and jittered retries. Increasing the global worker count alone was rejected because it would have sent a larger storm to the failing endpoint and kept the isolation defect.

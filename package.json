@@ -1,0 +1,51 @@
+{
+  "name": "conversation-search",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "CLOUDFLARE_ENV=development astro dev",
+    "deploy": "npm run build && wrangler deploy",
+    "do:generate": "drizzle-kit generate && node scripts/prepare-actor-migrations.mjs",
+    "cf-typegen": "wrangler types",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "lint": "oxlint --deny-warnings .",
+    "lint:fix": "oxlint --fix --deny-warnings .",
+    "typecheck": "astro check && node node_modules/typescript-native/bin/tsc --noEmit && node node_modules/typescript-native/bin/tsc --project tsconfig.client.json",
+    "test": "vitest run",
+    "test:runtime": "npm run build && node test/runtime-smoke.mjs && node test/processor-runtime.mjs",
+    "test:live": "node test/live-smoke.mjs",
+    "build": "CLOUDFLARE_ENV= astro build",
+    "preview": "astro preview",
+    "build:check": "npm run build && wrangler deploy --dry-run"
+  },
+  "dependencies": {
+    "@hono/swagger-ui": "^0.6.3",
+    "@huggingface/tokenizers": "^0.2.0",
+    "drizzle-orm": "^0.45.4",
+    "effect": "^4.2.1",
+    "hono": "^4.13.24",
+    "hono-openapi": "^1.6.0"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "@astrojs/cloudflare": "^14.4.10",
+    "@astrojs/partytown": "^2.1.9",
+    "@astrojs/sitemap": "^3.7.7",
+    "@types/node": "^26.6.11",
+    "astro": "^7.4.14",
+    "drizzle-kit": "^0.31.11",
+    "esbuild": "^0.28.2",
+    "miniflare": "^5.20261207.1",
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0",
+    "typescript": "^6.0.3",
+    "typescript-native": "npm:typescript@^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.172.1"
+  },
+  "engines": {
+    "node": ">=22.23.4"
+  }
+}

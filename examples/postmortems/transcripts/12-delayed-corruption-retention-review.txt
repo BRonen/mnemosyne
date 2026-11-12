@@ -1,0 +1,47 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1128 / RETENTION-LATE-07
+Incident date: 2026-11-28. Review date: 2026-11-30, 16:00–16:56 UTC.
+Participants: Maya Chen (engineering lead), Theo Bell (data platform), Priya Raman (SRE), Nora Haddad (security), Leo Martins (backend), Ana Costa (customer support), Sam Okafor (QA).
+Dataset notice: This is a fictional conversation created for search and retrieval testing. The policy changes below are decisions within the invented Harborline scenario, not real operational recommendations. Times are UTC.
+
+[16:00] Maya: This review is RETENTION-LATE-07, the discovery that an administrative formatter had truncated historical resolution notes sixteen days before anyone noticed. It is also a follow-up to RESTORE-DRILL-04. We need to explain the restoration, the delayed detection, and the new backup-retention decision without rewriting what we actually decided on November 9. Historical policy and current policy are both useful facts if their dates are preserved.
+
+[16:02] Theo: The formatter ran on November 12 at 18:40. A pagination bug reused the first page's length limit for subsequent notes, trimming 312 resolution-note bodies across four organizations. The problem was discovered on November 28 when a customer reopened an older incident. Newly written notes were fine. Our monitoring focused on current write failures, so it did not detect that a maintenance operation had shortened older content successfully.
+
+[16:04] Ana: The first report came from Cedar Works. They expected a detailed explanation of a routing outage and found only the first paragraph. Their new notes and attachments were present, which initially made this look like a display-collapse issue. We confirmed the stored note body itself was shorter. This was not the Unicode export-range bug: fetching the complete structured note returned the same truncated content.
+
+[16:06] Priya: At discovery time, production database backups ran daily at 03:00 UTC with fourteen-day retention, exactly as approved in RESTORE-DRILL-04. The corruption was sixteen days old. A pre-corruption snapshot had already expired under that policy. Recent backups faithfully contained the truncated notes. A successful backup and restore cannot recover a good version that is older than every retained snapshot.
+
+[16:08] Sam: Did the Wednesday restore checks pass even with bad notes? If so, we should explain what they verify. Otherwise people will ask why weekly restore testing didn't catch the problem. I don't want us to abandon a useful recovery check because it wasn't designed to detect every semantic content change.
+
+[16:10] Priya: The November 25 restore drill passed in forty-seven minutes, under the sixty-minute recovery-time objective. It verified checksums, schema, sampled histories, attachments, and the international-text canary. Those checks showed that a backup could be restored faithfully. They did not know that these particular 312 notes should have contained longer text. Operational restorability and business-content correctness are separate properties.
+
+[16:12] Theo: We recovered all 312 note bodies from the append-only note revision journal, which is retained separately for ninety days. The formatter had updated the current-note projection but had not modified prior journal entries. We selected each note's last revision before the formatter run, reviewed the diff, and replayed a corrective revision. The journal was our recovery source; no expired database snapshot was brought back.
+
+[16:15] Nora: We validated that the reconstruction used revisions from the same organization and note ID. We did not search globally for similar text and paste likely matches. Every repaired note has a recovery record linking its pre-formatter revision, truncated revision, and corrective revision. That provenance matters because a plausible restoration without identity checks could create a second integrity or confidentiality incident.
+
+[16:18] Maya: Timeline: report at 09:10 on November 28, formatter disabled at 09:38, scope confirmed at 12:20, reconstruction prepared by 17:00, and all 312 corrective revisions applied by 20:15. Customer verification finished on November 29 at 11:30. The historical damage began on November 12; the repair window began on November 28. Both dates belong in the incident narrative.
+
+[16:21] Leo: The formatter used a dry-run mode, but the dry run reported only how many rows would be touched. It did not report before-and-after lengths or content hashes. Reviewers saw 312 planned updates and approved the expected count. We need a meaningful preview that shows transformation effects, especially unexpected shortening, rather than presenting a row count as evidence that a content change is safe.
+
+[16:24] Theo: I'll change it to calculate a per-note diff and reject any shortening beyond an explicit approved rule. The formatter's intended job was whitespace cleanup in a derived display field, not truncation of the canonical resolution body. Going forward it will write only the derived display field. Canonical note content changes must create a revision through the normal note-edit path.
+
+[16:27] Maya: Now the retention decision. We considered thirty days, but the accepted policy is twenty-one days of daily database backups, effective December 1, 2026, at 03:00 UTC. The backup time remains daily at 03:00 UTC. The Wednesday 04:00 UTC restore-verification schedule remains unchanged. This explicitly supersedes the fourteen-day retention decision from November 9; it does not change the ninety-day revision-journal retention.
+
+[16:30] Priya: Twenty-one days gives a three-week snapshot window for the observed sixteen-day detection delay, with some margin. It does not guarantee recovery from arbitrarily old corruption. The additional storage estimate is 1.8 TiB at our current backup size. That is an estimate for planning, not measured usage or an invoice. We will measure actual storage and restore selection behavior after the policy has run long enough.
+
+[16:33] Nora: Extending retention cannot recreate snapshots that already expired. On December 1 we change deletion eligibility for retained and future backups. The full twenty-one-day window accumulates over time; we should not advertise that every date in the preceding twenty-one days immediately becomes recoverable. Access controls, encryption, and regional key separation stay the same as in the restore-drill repair.
+
+[16:36] Sam: For detection, we'll sample historical notes after every bulk transformation and compare canonical body hashes against the intended change set. We will also alert on an unexpected aggregate decrease in canonical text length. That is a heuristic and can have legitimate exceptions, so the strongest control remains making the formatter unable to write the canonical body. Monitoring is an additional check, not permission for broad write access.
+
+[16:39] Ana: Customers have confirmed the restored notes, and none of the four organizations is waiting for reconstruction now. We should not say the backup policy alone restored their data. The recovery came from the ninety-day append-only journal. The longer backup retention reduces a future gap; the formatter repair and better validation address the cause. Those are three different parts of the response.
+
+[16:42] Maya: Actions: RET-141, Priya, apply twenty-one-day backup retention effective December 1 at 03:00 UTC, due December 1. RET-142, Theo, restrict formatter writes to the derived display field and produce per-note diffs, due December 3. RET-143, Sam, bulk-change integrity scenarios and historical-note sampling, due December 4. RET-144, Nora, verify recovery provenance and journal access controls, due December 2.
+
+[16:45] Leo: Status from the earlier restore review: explicit region selection and decryption preflight were completed before the November 18 drill. The weekly job is running, and the November 25 drill took forty-seven minutes. Those improvements remain valuable. This incident doesn't mean RESTORE-DRILL-04 was fixed incorrectly; it reveals a different limit, the gap between when corruption occurs and when someone notices it.
+
+[16:48] Sam: For a future query, 'How long do we keep backups?' needs a time reference. Before December 1 the answer is fourteen days. The latest approved policy is twenty-one days effective December 1. Thirty days was considered and rejected for database backups, while thirty days is still the payment-idempotency record retention. Ninety days refers to the note revision journal. We have four numbers that are all meaningful in different contexts.
+
+[16:51] Priya: We have not approved hourly backups. The recovery-point objective remains twenty-four hours, and the recovery-time objective remains sixty minutes. The observed forty-seven-minute drill met the time objective. Longer retention protects against late discovery, while more frequent backups would reduce the age of the latest recovery point. Those are separate dimensions, so increasing one doesn't automatically change the other.
+
+[16:54] Maya: Final decision: all 312 notes were reconstructed from the revision journal; the unsafe formatter stays disabled until repaired; daily 03:00 UTC backups move from fourteen to twenty-one days of retention on December 1. Keep the earlier call in the record with its original decision. A reliable answer should explain the policy change and effective date, rather than treating the two transcripts as an unexplained contradiction.

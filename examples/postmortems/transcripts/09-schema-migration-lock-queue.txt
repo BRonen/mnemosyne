@@ -1,0 +1,43 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1119 / MIG-LOCK-14
+Incident date: 2026-11-19. Review date: 2026-11-20, 12:00–12:50 UTC.
+Participants: Maya Chen (engineering lead), Leo Martins (backend), Priya Raman (SRE), Theo Bell (data platform), Sam Okafor (QA), Ana Costa (customer support).
+Dataset notice: This is a fictional conversation created for search and retrieval testing. Database identifiers and statistics are synthetic. Times are UTC.
+
+[12:00] Maya: We are reviewing MIG-LOCK-14, yesterday's stalled project writes during a schema migration. The customer impact window was 12:03 to 12:21 on November 19. This incident involved the same database as DB-POOL-17, but the initiating mechanism was a lock queue, not an unsafe pool-size default. The distinction matters because the connection-budget changes from the earlier incident were already deployed and working.
+
+[12:02] Priya: A reporting transaction started at 11:52 and held a read lock on project_events. At 12:03 the migration tried to acquire an ACCESS EXCLUSIVE lock for an ALTER TABLE operation. That request waited behind the report. New application writes then queued behind the pending exclusive request. The migration had not changed the schema yet, but its waiting lock request was enough to block later work.
+
+[12:04] Leo: The intended schema change was adding a nullable event_origin column without a default. We described it as metadata-only and expected it to finish quickly. That statement assumes the required lock can be obtained immediately. In production, a long-running report meant the lock acquisition itself became the incident. The SQL was not doing a full table rewrite, and no index rebuild was responsible.
+
+[12:06] Ana: We saw 2,306 failed or timed-out write requests. Reads were mostly available, though some pages appeared stuck because they waited for a save before refreshing. Twenty-six organizations attempted writes during the window. The database did not lose committed events. Customers who retried could create duplicate client submissions, but our event operation IDs prevented duplicate committed events in the audited sample.
+
+[12:08] Theo: The report was an internal analytics export, not a customer query. It scanned historical event categories and left its transaction open while serializing the result. The expensive scan was only part of the duration; application code kept the transaction open for another six minutes while formatting CSV. Moving serialization outside the transaction will shorten lock lifetimes even if the query plan remains unchanged.
+
+[12:10] Sam: Why didn't the migration fail quickly? Our staging deploy runs the same migration runner. I expected a short lock timeout to make it retry later rather than sit in the queue. The runner's documentation says it uses a timeout, but I haven't found which database setting it actually applies.
+
+[12:12] Leo: It set statement_timeout to thirty minutes and did not set lock_timeout. A statement timeout is a broad upper bound on the whole operation. Thirty minutes is far too long to wait for a disruptive lock on a hot table. We had confused 'there is a timeout' with 'the lock acquisition is bounded tightly enough for production'. The accepted lock timeout will be two seconds, with a thirty-second statement timeout for this migration class.
+
+[12:15] Priya: At 12:06 the write-latency alarm fired. We first checked connection occupancy because of the earlier incident, but connections stayed under the configured budget. Wait-event inspection showed blocked lock requests. At 12:14 we canceled the waiting migration, and new writes began to drain immediately. At 12:17 we canceled the reporting transaction after confirming it was safe to retry. At 12:21 the write backlog cleared.
+
+[12:18] Maya: Was terminating the report the first recovery action? The order matters. If the waiting migration had immediately acquired its exclusive lock after the report ended, we might have moved into a different blocking period. I want the runbook to say why we canceled the migration before dealing with the long transaction.
+
+[12:20] Priya: Correct. We canceled the waiting migration first to remove the queued exclusive request. Then we canceled the report. We did not restart the database or terminate every session. The migration runner recorded cancellation as a failed attempt with no schema change applied. We verified the schema before rescheduling rather than assuming a canceled client command meant the database did nothing.
+
+[12:23] Theo: The report now uses a bounded read-only transaction, materializes its result, closes the transaction, and only then formats CSV. We'll also cap interactive report execution at five minutes. Longer historical analysis belongs in the reporting replica or an offline job. That is a workload placement decision, not permission to increase application lock timeouts until reports finish.
+
+[12:26] Leo: The migration policy will separate additive and destructive changes. Add the nullable column first, deploy readers and writers that tolerate both states, backfill in small batches, then add any stronger constraints in a later release after validation. This particular incident happened before the additive step could acquire its lock, so expand-and-contract alone wouldn't have prevented it. We also need the two-second lock timeout and preflight inspection of old transactions.
+
+[12:29] Sam: I'll reproduce a long reader, queue the migration behind it, and issue a write afterward. We should observe the migration aborting within the lock timeout and the write completing once that pending lock request is gone. A test that runs the ALTER TABLE on an idle database proves almost nothing about this failure mode. We'll inspect wait events as part of the test evidence.
+
+[12:32] Ana: Can support say the migration was rolled back? That may imply a schema change was reversed. In this case it was canceled before acquiring the lock, and the change wasn't applied. I'll write that we canceled a blocked migration and drained queued writes. It's less familiar language, but it accurately describes what customers need to understand.
+
+[12:35] Maya: Actions: MIG-111, Leo, two-second lock timeout and thirty-second statement timeout for online metadata migrations, due November 23. MIG-112, Theo, close report transactions before CSV serialization and route large reports away from the primary, due November 24. MIG-113, Sam, lock-queue integration scenario, due November 24. MIG-114, Priya, blocked-lock dashboard and migration preflight, due November 23.
+
+[12:38] Priya: The DB-POOL-17 follow-ups are useful here. We explicitly use twenty connections per replica and validate the 320-connection API budget, including rollout surge. Those controls prevented an additional uncontrolled connection surge, but they did not prevent lock contention within the permitted connections. Capacity limits and transaction behavior solve different failure modes. Please don't reopen DBP-41 as though its fix disappeared.
+
+[12:41] Leo: We rejected increasing the pool to sixty to 'give writes more room'. More connections would have created more waiters behind the same lock. We also rejected running migrations automatically during every application startup. A single coordinated migration job with explicit observability and bounded acquisition is easier to stop than twelve replicas racing to perform schema work.
+
+[12:44] Theo: One remaining uncertainty is whether every historical report can move to the replica without surprising users who expect immediate freshness. We'll inventory those reports and label acceptable lag. That design work is not complete today. It does not block the immediate fix of closing transactions before formatting output, which is correct regardless of where the query runs.
+
+[12:48] Maya: Final finding: a pending exclusive migration lock queued behind a long reporting transaction and blocked subsequent writes. The migration did not rewrite the table and the database did not run out of storage. The accepted controls are short lock acquisition, bounded statements, shorter report transactions, and staged schema changes. We'll retry the additive migration in a supervised window after those controls are verified.

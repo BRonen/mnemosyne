@@ -1,0 +1,45 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1106 / SEARCH-GAP-08
+Incident date: 2026-11-06. Review date: 2026-11-07, 13:00–13:51 UTC.
+Participants: Maya Chen (engineering lead), Theo Bell (data platform), Priya Raman (SRE), Leo Martins (backend), Sam Okafor (QA), Ana Costa (customer support).
+Dataset notice: This is a fictional conversation created for search and retrieval testing. All systems and incident statistics are invented. Times in this call are UTC.
+
+[13:00] Maya: This is SEARCH-GAP-08. Customers could download uploaded incident transcripts, but searches did not reliably find passages from some of them. The failure started with the indexer release at 07:30 on November 6. We rolled it back at 10:18. The original files remained intact, so let's be careful not to call this a transcript deletion incident. It was a gap between durable originals and derived search state.
+
+[13:02] Ana: We have 108 affected transcripts belonging to fourteen organizations. Nine support tickets came in, mostly phrased as 'upload succeeded but search cannot find it'. One person searched an exact incident marker, PX-ORCHID-771, and got no result. That was more diagnostic than searching a broad word like outage, because a broad query still returned older material and made the service look healthy.
+
+[13:04] Theo: The indexer processes passages in batches and keeps a byte checkpoint per original. The new code advanced the checkpoint after preparing embeddings but before persisting the batch manifest and completing the index writes. If the process failed in that interval, the next run started after the uncommitted batch. We counted 1,240 skipped passages. The checkpoint asserted progress that the durable derived state did not yet support.
+
+[13:06] Priya: Our first suspicion was normal vector-index visibility delay. The provider accepts an upsert before it becomes queryable, and that delay can be several minutes. But after an hour, the missing passage IDs were still absent from both the vector index and the keyword table. There was also no completed manifest for those ranges. Visibility delay could not explain a missing write that had never been submitted.
+
+[13:08] Leo: What did the upload status say? If it reported indexing complete, the UI was doing what we told it. I want to know whether we need to change the status name as well as the checkpoint ordering. We have been using the word indexed for things that are actually just accepted by an upstream API.
+
+[13:10] Theo: Status showed submitted for the affected jobs because the checkpoint reached the end of the original. That did not prove every passage had been submitted. Even in the healthy path, submitted only means the index accepted the vectors, not that search visibility is confirmed. We need two distinct corrections: fix the false advancement, and make the UI describe acceptance without promising immediate query visibility.
+
+[13:12] Sam: The fault-injection test killed the worker after the first write and reproduced the gap. Our previous restart test killed it before preparing the batch, so it retried safely. We had chosen the easy boundary. The dangerous one was after an irreversible-looking checkpoint update but before the work represented by that update had durable receipts. We should enumerate those boundaries instead of choosing one arbitrary crash point.
+
+[13:14] Maya: Walk us through recovery. We cannot simply rewind every job and hope duplicates disappear, especially if the same transcript has been uploaded twice under different IDs. What made the repair bounded, and how did we prove we didn't corrupt the originals while rebuilding the search material?
+
+[13:16] Theo: We paused indexing, took the list of affected job IDs from the deployment window, and compared their expected passage boundaries with persisted manifests. Original object ETags matched the upload records. We rebuilt only missing ranges from those immutable originals. Passage IDs are deterministic for a transcript ID and byte range, so resubmitting an already-present passage is an idempotent update. Different uploads remain separate transcripts even if their text is identical.
+
+[13:18] Priya: Recovery completed at 14:42 on November 6, after rollback at 10:18. The interval includes recomputing the missing embeddings and waiting for search visibility. At 14:42 we verified every repaired marker through both retrieval branches. We didn't declare success just because the upsert API returned 200. The last provider mutation receipt was searchable before we closed the incident.
+
+[13:20] Ana: Can the customer-facing note say we lost no data? The original text survived, but search results were incomplete for several hours. I think 'original transcripts remained available; we rebuilt missing search entries' is more precise. One team had used the answer endpoint and got an insufficient-context response. The model did not invent the missing passage, but that doesn't make the underlying retrieval failure harmless.
+
+[13:23] Leo: The accepted design should use a durable outbox. First record the batch intent, then prepare the passages and vectors, then persist a completed manifest and keyword writes together where possible. Submit the vectors using deterministic IDs, save the provider mutation receipt, and only then advance the source checkpoint. If we crash after acceptance but before saving the receipt, we may submit again. That is acceptable only because the vector IDs are stable.
+
+[13:26] Theo: Exactly. We should describe this as at-least-once processing with idempotent writes, not exactly-once indexing. The object store, SQL database, and vector service do not share a transaction. A manifest records enough information to resume without silently skipping work. It does not magically make the three services atomic. We also need a lease token so a stale worker cannot publish a newer checkpoint after its lease has expired.
+
+[13:29] Sam: I will exercise crashes after intent creation, after passage storage, after keyword commit, after vector acceptance, and before checkpoint persistence. The assertions will compare the final set of searchable passage IDs, not merely count successful function calls. Duplicate submissions are allowed. Missing passages, mismatched byte references, and checkpoints that outrun completed manifests are not.
+
+[13:32] Priya: Monitoring will compare original-byte coverage with completed manifests and track the oldest incomplete batch. A queue-depth graph alone did not detect this because the faulty code removed work from the queue. I propose an alert when the oldest incomplete batch is over fifteen minutes old, and a daily audit that samples completed jobs for missing range coverage. The audit is a safety net, not the main correctness mechanism.
+
+[13:35] Maya: Action SRCH-81 belongs to Theo: implement the durable outbox and checkpoint ordering by November 12. SRCH-82 belongs to Sam: crash-boundary tests by November 13. SRCH-83 belongs to Priya: incomplete-batch and coverage monitoring by November 13. Ana and Jules will revise the submitted-state wording by November 10. The original repair is complete; the durable redesign is still planned at this review.
+
+[13:38] Leo: There's a relation to PAY-IDEM-23, but not a shared bug. In both cases, an uncertain outcome needs a stable identity and durable state. Payments used a changing key; indexing advanced a checkpoint too soon. The payment deduplication record lasts thirty days. That number is not our search manifest retention, which we have not decided here. Please don't copy a convenient duration across unrelated storage lifecycles.
+
+[13:41] Theo: We also rejected increasing the search similarity threshold to hide weak results. The problem was absent passages, not low-quality embeddings. Changing minScore would have removed additional candidates and made the symptom worse. The exact marker PX-ORCHID-771 remains a useful keyword canary, while paraphrased questions test semantic retrieval after the material exists.
+
+[13:45] Ana: For the demonstration, I'll ask, 'Why did uploaded conversations disappear from search while downloads still worked?' The expected explanation is the checkpoint advanced before durable batch completion, leaving 1,240 passages unindexed across 108 transcripts. If the answer says the original files were deleted, it has confused this incident with a different failure class.
+
+[13:49] Maya: Close with that distinction and the accepted repair. Originals are the source of truth. Search passages, embeddings, and keyword rows are rebuildable derivatives. A successful upload is not proof of search visibility, and a submitted status is not a license to skip durable bookkeeping. Those are the decisions we want future responders to find.

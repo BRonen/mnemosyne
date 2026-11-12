@@ -1,0 +1,64 @@
+---
+import { sampleTranscripts } from "../../data/sample-transcripts";
+
+export const prerender = true;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Browse fictional engineering post-mortem calls to try conversation search." />
+    <link rel="icon" href="data:," />
+    <link rel="sitemap" href="/sitemap-index.xml" />
+    <title>Sample transcripts · Conversation search</title>
+  </head>
+  <body>
+    <main>
+      <nav aria-label="Main navigation">
+        <a href="/">← Conversation search</a>
+        <a href="/docs">API documentation</a>
+      </nav>
+      <header>
+        <p class="eyebrow">EXAMPLE CONVERSATIONS</p>
+        <h1>Sample transcripts</h1>
+        <p class="intro">{sampleTranscripts.length} fictional engineering post-mortem calls. Read a transcript or download a .txt file to try in the app.</p>
+      </header>
+      <ul>
+        {sampleTranscripts.map((transcript) => (
+          <li>
+            <h2><a href={transcript.href}>{transcript.title}</a></h2>
+            <p class="filename">{transcript.filename}</p>
+            <div class="file-actions">
+              <span>{(transcript.size / 1024).toFixed(1)} KB · UTF-8 text</span>
+              <a href={transcript.href} download={transcript.filename} aria-label={`Download ${transcript.title}`}>Download .txt</a>
+            </div>
+          </li>
+        ))}
+      </ul>
+      <footer>All people, organizations, and incidents in these samples are fictional.</footer>
+    </main>
+  </body>
+</html>
+
+<style>
+  :global(body) { margin: 0; font-family: system-ui, sans-serif; color: #24352f; background: #f6f7f3; }
+  main { max-width: 992px; margin: auto; padding: 40px 24px 24px; }
+  nav, .file-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 24px; }
+  a { color: #245c43; text-underline-offset: 4px; }
+  a:hover { color: #194b34; }
+  a:focus-visible { outline: 3px solid #88bca3; outline-offset: 3px; }
+  nav a, .file-actions a { display: inline-flex; align-items: center; min-height: 44px; font-size: .85rem; font-weight: 600; }
+  header { margin: 32px 0; }
+  .eyebrow { font-size: .72rem; font-weight: 700; letter-spacing: .13em; color: #5c7165; }
+  h1 { font-size: clamp(2rem, 4vw, 3rem); line-height: 1.12; letter-spacing: -.04em; margin: 18px 0 12px; }
+  .intro { color: #617067; line-height: 1.6; max-width: 640px; }
+  ul { list-style: none; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  li { background: white; border: 1px solid #dbe1d9; border-radius: 14px; padding: 24px; min-width: 0; }
+  h2 { font-size: 1.1rem; line-height: 1.4; margin: 0 0 12px; text-transform: capitalize; }
+  .filename { font-size: .78rem; color: #657368; overflow-wrap: anywhere; }
+  .file-actions { color: #657368; font-size: .78rem; }
+  footer { color: #657368; font-size: .78rem; margin-top: 32px; line-height: 1.6; }
+  @media (max-width: 680px) { main { padding: 24px 18px; } ul { grid-template-columns: 1fr; } }
+</style>

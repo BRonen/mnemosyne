@@ -1,0 +1,43 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1110 / AUTH-KID-12
+Incident date: 2026-11-10. Review date: 2026-11-11, 11:00–11:47 UTC.
+Participants: Maya Chen (engineering lead), Nora Haddad (security), Priya Raman (SRE), Leo Martins (backend), Jules Park (frontend), Ana Costa (customer support), Sam Okafor (QA).
+Dataset notice: This is a fictional conversation created for search and retrieval testing. No real tokens, secrets, or user identities appear here. Times are UTC.
+
+[11:00] Maya: This review covers AUTH-KID-12, yesterday's login failures following a routine signing-key rotation. The impact window was 08:00 to 08:12 on November 10. Existing sessions signed with the older key continued to work, while some newly issued sessions failed validation. It looked like a partial authentication outage because whether a request succeeded depended on which signing key issued the token and which validator handled it.
+
+[11:02] Ana: We counted 618 affected login sessions, not 618 distinct people. Forty-three people tried again and created additional sessions. The browser showed 'your session has expired', which encouraged another login and produced the same failure. There were twelve support tickets. We have not found any case where the wrong user gained access or a token was accepted without a valid signature.
+
+[11:04] Nora: At 08:00 the identity service began signing with key ID auth-key-2026-11-b. Its published key set included both the old and new public keys. The API validators had cached the old set for twenty-four hours and did not refresh on an unknown key ID. They rejected the new token correctly against their incomplete local key set. The issuer was publishing the new public key; the consumers were not discovering it.
+
+[11:06] Leo: The caching helper stored one key set per issuer URL. That part is reasonable. The bug was that an unknown kid was treated as a final authentication failure until the whole cache expired. We had no bounded refresh path. Restarting a validator caused a fresh fetch, which explains why a few instances recovered earlier than the rest and made the graph look random.
+
+[11:08] Priya: We initially investigated clock skew because the logs grouped all token-validation failures together. But NTP offsets were under forty milliseconds, and failures were not about exp or nbf. The actual diagnostic category was JWKS_KID_MISS. We should expose categories without logging raw tokens. A single 'unauthorized' metric tells us customers are blocked but not whether the cause is expiry, issuer mismatch, signature failure, or an unknown key.
+
+[11:10] Jules: The frontend message needs to change too. A rejected session isn't always something a user can fix by logging in again. We can keep the user-facing wording simple but stop the automatic login redirect loop after one failed refresh. Then show a service-unavailable explanation with a correlation ID. We should not show key IDs or signature diagnostics to ordinary users; those belong in operator logs.
+
+[11:12] Sam: The rotation test only verified tokens after clearing the validator cache. That proved fresh discovery worked, not that rotation worked with warm production caches. I'll make the new test issue a token with the old key, warm the cache, publish both keys, switch signing to the new key, and validate again without restarting anything. The assertion must cover old and new tokens during overlap.
+
+[11:14] Maya: There was a suggestion in the incident channel to skip signature validation for fifteen minutes while the key cache caught up. I want that explicitly rejected in the record. We recovered by refreshing trusted public-key data, not by weakening token verification. No one should find an isolated message and mistake that proposal for an approved emergency procedure.
+
+[11:16] Nora: Agreed. Signature verification remains mandatory. The accepted behavior is one coalesced key-set refresh when a token presents an unknown kid from a configured issuer. We retry validation once after that refresh. If the key still does not exist or the signature fails, reject the token. We will not fetch a URL supplied by the token itself; trusted issuer configuration controls the discovery endpoint.
+
+[11:19] Priya: We also need rate limits so arbitrary unknown key IDs cannot force unlimited outbound fetches. The decision is at most one refresh per issuer per sixty seconds on each validator process, with concurrent requests sharing the same in-flight refresh. Normal cache freshness will be five minutes, down from twenty-four hours. The sixty-second suppression and five-minute freshness are separate controls, not contradictory TTLs.
+
+[11:22] Leo: What happens when the key endpoint is temporarily unavailable? We should continue validating tokens whose keys are already in the last known good set, subject to the token's own validity. But we cannot accept a token signed by an unknown key just because discovery failed. That produces a clear tradeoff: known-key traffic can continue while new-key traffic fails closed until discovery recovers.
+
+[11:24] Nora: Yes. The issuer will publish the next public key at least thirty minutes before it starts signing with it and keep the previous key published for at least twenty-four hours after the switch. That overlap supports normal token lifetime and slow consumers. We still need the unknown-kid refresh because emergency rotations and cache failures can happen. Prepublication is a defense, not a replacement for correct validation behavior.
+
+[11:27] Ana: The support statement should say 'newly issued sessions were rejected by validators using stale signing-key metadata'. It should not say passwords were wrong or accounts were locked. Nobody needed to reset a password. We asked users to retry after recovery because a new request could then validate normally, not because changing their credentials repaired the problem.
+
+[11:29] Priya: Timeline for the report: rotation at 08:00, error alarm at 08:02, incident declared at 08:04, new signing paused at 08:06, controlled cache refresh started at 08:07, and all validators healthy at 08:12. We resumed signing with the new key at 08:25 after validating every instance. The twelve-minute customer impact window ends at 08:12, not at the later resume time.
+
+[11:32] Sam: I'll include a malicious-looking but harmless test token with an arbitrary kid and an untrusted discovery URL. The test should show no network request to that URL and no bypass. We also need a burst of unknown kids to verify refresh coalescing, then a real rotation to ensure the suppression doesn't leave us stuck indefinitely. The tests should use generated local keys, never production signing material.
+
+[11:35] Maya: Actions: AUTH-51, Leo, bounded unknown-key refresh and five-minute freshness, due November 13. AUTH-52, Nora, publish the thirty-minute prepublication and twenty-four-hour overlap procedure, due November 12. AUTH-53, Sam, warm-cache rotation and refresh-burst tests, due November 14. AUTH-54, Jules, stop the login redirect loop and improve the error message, due November 16.
+
+[11:38] Leo: There is a superficial similarity to the payment incident's ten-minute cache, but the remedies differ. Payment correctness moved to durable operation records retained thirty days. Here we are caching public-key metadata and need bounded freshness plus refresh on a specific miss. 'Make every cache last longer' would worsen this incident and still not solve the payment race.
+
+[11:41] Nora: For logging, retain the issuer name, key ID, validator instance, failure category, and correlation ID. Never log the complete bearer token. A public key ID is useful diagnostic metadata; a bearer token can grant access. The incident sample we circulated was a synthetic token, but that should not become a precedent for copying customer Authorization headers into tickets.
+
+[11:45] Maya: Final decision: keep strict verification, refresh trusted key metadata on unknown kid with a sixty-second bound, use five-minute normal freshness, and improve rotation overlap and tests. The root cause was a stale validator key cache with no miss-triggered refresh. It was not clock skew, compromised passwords, or a missing public key at the issuer.

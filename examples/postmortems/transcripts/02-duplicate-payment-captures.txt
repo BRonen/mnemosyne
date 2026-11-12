@@ -1,0 +1,45 @@
+Harborline Engineering — Incident Review Call
+Record: PM-2026-1104 / PAY-IDEM-23
+Incident date: 2026-11-04. Review date: 2026-11-05, 15:00–15:52 UTC.
+Participants: Maya Chen (engineering lead), Leo Martins (backend), Priya Raman (SRE), Ana Costa (customer support), Nora Haddad (security and risk), Sam Okafor (QA).
+Dataset notice: This is a fictional conversation created for search and retrieval testing. All payment amounts and customer names are invented. Times in this call are UTC.
+
+[15:00] Maya: Today's review is PAY-IDEM-23, the duplicate payment captures on November 4. This is a billing integrity incident, distinct from Monday's connection exhaustion. The affected window was 09:12 to 11:06 UTC. We disabled automatic payment retries at 11:06 and reconciled the ledger before re-enabling them. The central question is why a retry of one purchase could create another charge after we had already accepted the first.
+
+[15:02] Ana: We confirmed 37 duplicate captures across 31 orders. The duplicate amount was EUR 4,812.40. Six orders had more than one extra capture, which explains why captures and orders differ. The ordinary captures for those orders were legitimate. We are refunding only the extras. Do not describe the amount as total sales during the incident or say that 37 customers were affected; there were 31 affected orders belonging to 28 customer accounts.
+
+[15:04] Leo: The initial hypothesis was that the provider ignored our idempotency header. That was wrong. On the first request we sent a stable key derived from merchant ID and checkout attempt. On a retry after a timeout, one code path generated a new attempt identifier. The provider saw a different key and correctly treated it as another operation. Our internal duplicate check lived in a cache with a ten-minute expiration, so delayed retries escaped it as well.
+
+[15:06] Priya: The provider's response latency rose around 09:10. We used an eight-second client timeout. Some requests completed on the provider side after eight seconds, but our worker recorded an uncertain outcome and scheduled a retry. The retry queue allows attempts for up to twenty-four hours. A ten-minute duplicate cache cannot protect a twenty-four-hour retry window even if keys are stable, and here they were not stable on every path.
+
+[15:08] Nora: Let's avoid calling a timeout a declined payment. A timeout means we did not observe the result. Treating uncertainty as failure is what made the next capture seem safe. The ledger needs an explicit pending-reconciliation state. Operators should not have to guess whether 'failed' means the provider rejected the charge, our network failed, or the worker died after the provider committed.
+
+[15:10] Sam: In the replay, I introduced a timeout before the provider processed the request, and we got one capture. That was our existing test. When I moved the timeout to after provider commit but before the response reached us, we got two. We had tested a failure before the external side effect, but never the ambiguous boundary after it. The provider sandbox can simulate both, so we don't need to rely on timing accidents.
+
+[15:12] Maya: What stopped the incident? We need separate mitigation from repair. Disabling retries prevented more duplicate attempts, but it left legitimate purchases pending. We cannot say the issue was fully repaired at 11:06 if people were still waiting for us to reconcile their first payment.
+
+[15:14] Leo: At 10:41 support connected two similar complaints. At 10:47 we declared the incident. At 11:06 automatic capture retries were disabled. At 11:22 we deployed a guard that blocks a second capture while the first attempt is unresolved. The reconciliation job finished at 13:18. That is when pending legitimate purchases were moved to their observed provider state. Refunds were submitted later, and finance confirmed every duplicate refund by 08:40 today, November 5.
+
+[15:17] Ana: Our first draft message promised the money would appear immediately. We changed that because submitting a refund and the customer's bank displaying it are different events. We can confirm that all 37 duplicate captures have matching refund records. We cannot promise an exact bank posting time. The support ticket template now distinguishes refund submitted, provider accepted, and customer-visible settlement.
+
+[15:19] Priya: There were 864 retry attempts in the window, but that is not the duplicate count. Most were safely deduplicated or occurred before any provider commit. The spike in retries was useful as a symptom, but it did not tell us how many extra charges occurred. Our authoritative count came from joining provider capture references to the order ledger, then checking that each extra reference had a refund.
+
+[15:21] Leo: The permanent key will be the pair merchant_id and client_operation_id. We will persist that pair in the database with a unique constraint before sending a capture. The same operation keeps the same key across worker restarts, queue retries, and manual reconciliation. A failed network request must not mint a new operation ID. A genuinely new customer purchase needs a new operation ID even if its amount and cart happen to match.
+
+[15:24] Nora: How long will those operation records remain? I heard seven days in yesterday's channel and thirty days in the design. We need the answer written clearly because support may retry an unresolved operation after a weekend. I also want to avoid retaining card details just because we need an idempotency record.
+
+[15:26] Leo: The accepted deduplication retention is thirty days. Seven days was an early proposal and was rejected. The record contains the merchant identifier, operation identifier, provider reference, final state, and timestamps. It does not contain card numbers or security codes. Financial ledger retention is a separate policy; deleting a deduplication record after thirty days does not mean deleting the accounting entry.
+
+[15:28] Sam: I'll test retries at nine minutes, eleven minutes, twenty-three hours, and after a worker restart. We also need concurrent duplicate requests so the unique constraint, rather than a check-then-insert race, decides the winner. For a timeout after commit, the next action should be provider reconciliation. For a definite provider decline, a later explicit purchase can create a new operation. Those are different branches.
+
+[15:31] Priya: We'll alert when unresolved capture attempts exceed two percent of attempts for ten minutes, with a minimum of twenty attempts to avoid a noisy denominator. That is an operational alarm, not a claim that two percent duplicate captures are acceptable. Any confirmed duplicate capture still deserves investigation. We also need a count of operations stuck pending beyond fifteen minutes, since low-volume merchants can be hidden by the global rate.
+
+[15:34] Maya: Actions: PAY-61, Leo, durable idempotency records and stable retry keys, due November 9. PAY-62, Sam, ambiguous-timeout and concurrency tests, due November 10. PAY-63, Priya, pending-state and retry-rate alarms, due November 10. PAY-64, Ana, verify customer notifications against the refund reconciliation report today. The refunds are complete at review time; these engineering actions are not.
+
+[15:37] Ana: Northstar Workshop was also affected by Monday's database incident. Their finance contact asked whether the outages were connected. We should say that we found no common technical cause. Monday exhausted database connections; this incident mishandled uncertain payment results and key lifetime. The same customer appearing in both reports is not evidence that their account triggered either incident.
+
+[15:40] Nora: I recommend including one sentence in the runbook: never retry a financial side effect merely because the response was lost. First reuse its stable operation identity and reconcile the observed outcome. That wording is more useful than 'make retries safe', which sounds reassuring but leaves every boundary undefined. We should use the same principle when we review webhooks, although a webhook delivery has different consequences from a capture.
+
+[15:43] Leo: We considered making the cache expiration twenty-four hours as a quick permanent fix. We rejected that because cache eviction and restart would still remove our only guard, and the mutable retry key would remain. The temporary cache stays as a performance optimization, but correctness belongs to the durable unique record. The provider's own idempotency support remains an additional defense.
+
+[15:48] Maya: Closing summary for the record: 37 duplicate captures, 31 orders, 28 accounts, EUR 4,812.40 refunded. The accepted design is durable idempotency keyed by merchant and client operation, retained thirty days, plus reconciliation for ambiguous timeouts. No evidence indicates that the provider ignored an unchanged key. Keep that correction beside the initial hypothesis when writing the incident report.
