@@ -99,8 +99,10 @@ Requires Node.js 22.23.4+ and an R2-enabled Cloudflare account.
 
 ### Nix development shell
 
-The flake pins Node.js 22 and npm and supplies Git, curl, jq, k6, Docker's client and psql. Enter it with
-`nix develop --no-pure-eval`, or run `direnv allow` to use the existing `.envrc`.
+The flake pins Node.js 22 and npm and supplies Git, curl, jq, k6, Docker's client and psql.
+From the project root, run `direnv allow` or `nix develop path:./nix --no-pure-eval`.
+The explicit path lets Nix load only the flake files and bypasses the Git
+library that rejects SHA-256 repositories.
 The project uses npm and `package-lock.json`; Wrangler comes from the project's
 dependencies.
 
@@ -113,14 +115,15 @@ and authenticate Workers AI with `npx wrangler login`. Entering the shell does n
 install dependencies, provision resources, or apply migrations.
 
 ```sh
-devenv up  # starts Postgres on 5433 and Astro at http://127.0.0.1:8787
+devenv-flake-up  # starts Postgres on 5433 and Astro at http://127.0.0.1:8787
 # In another development shell, once Postgres is ready:
 npm run db:migrate
 app-check # formatting, lint, types, unit tests, build, and Wrangler dry run
 npm run test:postgres # disposable local database; AI is stubbed
 ```
 
-You can also start the process with `nix run .#devenv-up --no-pure-eval`.
+With direnv, `devenv up` also works. In a manual Nix shell, use `devenv-flake-up`
+to avoid reloading the flake from the repository root.
 `npm run test:runtime` runs the local Worker and Durable Object integration tests
 separately. The default app uses local Postgres, R2 and Durable Objects. Workers AI
 remains remote and consumes Cloudflare quota; the automated tests stub AI.

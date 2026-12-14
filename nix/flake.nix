@@ -67,7 +67,7 @@
                     if [ ! -e .dev.vars.postgres ]; then
                       (umask 077; cp -n .dev.vars.example .dev.vars.postgres)
                     fi
-                    echo "Set API_TOKEN in .dev.vars.postgres, then start devenv up and run npm run db:migrate; see README.md."
+                    echo "Set API_TOKEN in .dev.vars.postgres, then start devenv-flake-up and run npm run db:migrate; see README.md."
                   '';
                 };
 
@@ -87,10 +87,10 @@
                 enterShell = ''
                   echo "Mnemosyne — Node $(node --version), npm $(npm --version)"
                   echo "app-setup: install dependencies and create the development secrets template if missing."
-                  echo "devenv up: start Postgres and Astro at http://127.0.0.1:8787."
+                  echo "devenv-flake-up: start Postgres and Astro at http://127.0.0.1:8787."
                   echo "app-check: formatting, lint, types, unit tests, and build checks."
                   echo "Postgres (Lead + pgvector), R2 and Durable Objects are local; Workers AI uses your Cloudflare account."
-                  echo "Start Docker before devenv up. Run npm run db:migrate once Postgres is ready."
+                  echo "Start Docker before devenv-flake-up. Run npm run db:migrate once Postgres is ready."
                   echo "Cloudflare login, resource creation, and migrations are manual; see README.md."
                 '';
               })
