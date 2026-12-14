@@ -15,7 +15,7 @@ import {
   UploadStatusResponse,
 } from "../src/shared/api-schemas";
 import { SearchInput } from "../src/server/query-engine/model";
-import { fixture, token } from "./fixture";
+import { fixture } from "./fixture";
 
 // The subset inspected below; production schema conversion is also exercised in workerd.
 type Operation = {
@@ -192,12 +192,6 @@ describe("OpenAPI documentation", () => {
       const value = await response.json();
       return Schema.decodeUnknownSync(schema)(value) as S["Type"];
     };
-    const get = (path: string) =>
-      f.run(
-        new Request(`https://example.com${path}`, {
-          headers: { Authorization: `Bearer ${token}` },
-        }),
-      );
     const text = "SQLite avoids another server. Café São Paulo 🌱.";
     const upload = await check(
       UploadCreatedResponse,
@@ -210,18 +204,16 @@ describe("OpenAPI documentation", () => {
     );
     await check(
       UploadReceivedResponse,
-      await f.run(
-        new Request(`https://example.com${upload.uploadPath}`, {
-          method: "PUT",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "text/plain" },
-          body: text,
-        }),
-      ),
+      await f.request(upload.uploadPath, {
+        method: "PUT",
+        headers: { "Content-Type": "text/plain" },
+        body: text,
+      }),
       201,
     );
-    await check(UploadStatusResponse, await get(`/uploads/${upload.transcriptId}`));
+    await check(UploadStatusResponse, await f.request(`/uploads/${upload.transcriptId}`));
     await f.poll();
-    await check(UploadStatusResponse, await get(`/uploads/${upload.transcriptId}`));
+    await check(UploadStatusResponse, await f.request(`/uploads/${upload.transcriptId}`));
     for (const mode of ["semantic", "keyword", "hybrid"]) {
       for (const path of ["/search", "/search/passages"])
         await check(SearchResponse, await f.send(path, { query: "SQLite", mode }));
@@ -232,17 +224,17 @@ describe("OpenAPI documentation", () => {
     );
     await check(BackfillResponse, await f.send("/indexes/keyword/backfill", {}));
     const batch = [...f.batches.values()][0]!;
-    await check(BatchResponse, await get(`/indexing/batches/${batch.id}`));
+    await check(BatchResponse, await f.request(`/indexing/batches/${batch.id}`));
     f.batches.set(batch.id, {
       ...batch,
       state: "failed",
       lease_token: null,
       lease_until: 0,
-      last_error: "Vectorize.upsert",
+      last_error: "Postgres.publishPassages",
     });
-    const failed = await check(FailedBatchesResponse, await get("/indexing/batches/failed"));
+    const failed = await check(FailedBatchesResponse, await f.request("/indexing/batches/failed"));
     expect(failed.batches).toHaveLength(1);
-    await check(UploadStatusResponse, await get(`/uploads/${upload.transcriptId}`));
+    await check(UploadStatusResponse, await f.request(`/uploads/${upload.transcriptId}`));
     await check(RetryBatchResponse, await f.send(`/indexing/batches/${batch.id}/retry`, {}));
     await check(ErrorResponse, await f.send("/search", {}), 400);
   });

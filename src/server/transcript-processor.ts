@@ -10,14 +10,11 @@ import {
 import {
   readLocalDeletion,
   initialDeletion,
+  StoredDeletion,
   readLocalBatch,
   readLatestBatch,
   compactCompletedBatches,
   COMPACTION_KEY,
-  importLegacyStep,
-  legacyBatch,
-  legacyLatestBatch,
-  legacyDeletion,
 } from "./query-engine/state";
 import { processorEngineLayer } from "./query-engine/coordination";
 
@@ -28,6 +25,7 @@ import {
   begin,
   settle,
   fail,
+  defer,
   alarmTime,
   eventProgress,
   type Running,
@@ -112,30 +110,19 @@ export class TranscriptProcessor extends DurableObject<Env> {
 
   async deletion(id: string) {
     this.assertIdentity(id);
-    return (
-      (await readLocalDeletion(this.ctx.storage)) ??
-      (id.length === 64 || (await this.ctx.storage.get("imported"))
-        ? null
-        : legacyDeletion(this.env.KEYWORDS, id))
-    );
+    const row = await readLocalDeletion(this.ctx.storage);
+    return row === null ? null : Schema.encodeSync(StoredDeletion)(row);
   }
 
   async batch(id: string) {
-    const row =
-      (await readLocalBatch(this.ctx.storage, id)) ??
-      ((await this.ctx.storage.get("imported")) ? null : await legacyBatch(this.env.KEYWORDS, id));
+    const row = await readLocalBatch(this.ctx.storage, id);
     if (row) this.assertIdentity(row.job_id);
     return row;
   }
 
   async latestBatch(id: string) {
     this.assertIdentity(id);
-    return (
-      (await readLatestBatch(this.ctx.storage)) ??
-      (id.length === 64 || (await this.ctx.storage.get("imported"))
-        ? null
-        : legacyLatestBatch(this.env.KEYWORDS, id))
-    );
+    return readLatestBatch(this.ctx.storage);
   }
 
   async watch(input: WatchEvent): Promise<void> {
@@ -143,7 +130,10 @@ export class TranscriptProcessor extends DurableObject<Env> {
     this.assertIdentity(event.transcriptId);
     await this.ctx.storage.transaction(async (tx) => {
       if (event.kind === "delete" && !(await readLocalDeletion(tx)))
-        await tx.put("deletion", initialDeletion(event.transcriptId));
+        await tx.put(
+          "deletion",
+          Schema.encodeSync(StoredDeletion)(initialDeletion(event.transcriptId)),
+        );
       const state = enqueue(this.workflow.readMachine(), event, Date.now() + 1);
       this.workflow.queue(eventProgress(event), event.kind === "retry");
       this.workflow.writeMachine(state);
@@ -189,86 +179,74 @@ export class TranscriptProcessor extends DurableObject<Env> {
     const layer = processorEngineLayer(this.env, this.ctx.storage, this.workflow.report);
     let nextAt: number | null = Date.now() + 1;
     let consumed = false;
-    let failure: ReturnType<typeof fail> | null = null;
+    let failure: ReturnType<typeof fail> | ReturnType<typeof defer> | null = null;
     let active: Progress = eventProgress(snapshot.event);
     let outcome: ActionOutcome | null = null;
     let failureOperation = "Processor.stateFailed";
     let failureDetails: ReturnType<typeof serviceErrorDetails> | undefined;
+    let retryAt: number | undefined;
     const observeFailure = <A, R>(program: Effect.Effect<A, ServiceError, R>) =>
       program.pipe(
         Effect.tapError((error) =>
           Effect.sync(() => {
             failureOperation = safeOperation(error.operation);
             failureDetails = serviceErrorDetails(error);
+            retryAt = error.retryAt;
           }),
         ),
       );
     try {
-      if (snapshot.event.transcriptId.length !== 64 && !(await this.ctx.storage.get("imported"))) {
-        active = { kind: "adoption", phase: "importing" };
-        this.workflow.start(active);
-      }
-      failureOperation = "Processor.adoptionFailed";
-      const imported = await importLegacyStep(
-        this.ctx.storage,
-        this.env.KEYWORDS,
-        this.env.DOCUMENTS,
-        snapshot.event.transcriptId,
-      );
-      if (active.kind === "adoption")
-        this.workflow.update(
-          active,
-          imported
-            ? { status: "succeeded", completedAt: Date.now() }
-            : { status: "waiting", progress: active, reason: "next_step", nextAttemptAt: nextAt },
+      const deletion = await readLocalDeletion(this.ctx.storage);
+      active = deletion
+        ? { kind: "deletion", phase: deletion.phase }
+        : this.workflow.lastProgress(eventProgress(snapshot.event));
+      if (deletion) this.workflow.cancelIndexing();
+      this.workflow.start(active);
+      if (snapshot.event.kind === "watch") {
+        nextAt = await Effect.runPromise(
+          observeFailure(runTranscriptStep(snapshot.event.transcriptId)).pipe(
+            Effect.provide(layer),
+          ),
         );
-      failureOperation = "Processor.stateFailed";
-      if (imported) {
-        const deletion = await readLocalDeletion(this.ctx.storage);
-        active = deletion
-          ? { kind: "deletion", phase: deletion.phase }
-          : this.workflow.lastProgress(eventProgress(snapshot.event));
-        if (deletion) this.workflow.cancelIndexing();
-        this.workflow.start(active);
-        if (snapshot.event.kind === "watch") {
-          nextAt = await Effect.runPromise(
-            observeFailure(runTranscriptStep(snapshot.event.transcriptId)).pipe(
-              Effect.provide(layer),
-            ),
-          );
-          outcome = await Effect.runPromise(
-            observeFailure(
-              inspectOutcome(
-                snapshot.event.transcriptId,
-                nextAt,
-                this.workflow.lastProgress(active),
-              ),
-            ).pipe(Effect.provide(layer)),
-          );
-        } else {
-          await Effect.runPromise(
-            observeFailure(applyIntent(snapshot.event)).pipe(Effect.provide(layer)),
-          );
-          consumed = true;
-          outcome =
-            snapshot.event.kind === "retry" && !deletion
-              ? { progress: active, state: { status: "succeeded", completedAt: Date.now() } }
-              : await Effect.runPromise(
-                  observeFailure(
-                    inspectOutcome(
-                      snapshot.event.transcriptId,
-                      nextAt,
-                      this.workflow.lastProgress(active),
-                    ),
-                  ).pipe(Effect.provide(layer)),
-                );
-          if (snapshot.event.kind === "retry" && !deletion)
-            this.workflow.queue({ kind: "indexing", phase: "preparing" }, true);
-        }
+        outcome = await Effect.runPromise(
+          observeFailure(
+            inspectOutcome(snapshot.event.transcriptId, nextAt, this.workflow.lastProgress(active)),
+          ).pipe(Effect.provide(layer)),
+        );
+      } else {
+        await Effect.runPromise(
+          observeFailure(applyIntent(snapshot.event)).pipe(Effect.provide(layer)),
+        );
+        consumed = true;
+        outcome =
+          snapshot.event.kind === "retry" && !deletion
+            ? { progress: active, state: { status: "succeeded", completedAt: Date.now() } }
+            : await Effect.runPromise(
+                observeFailure(
+                  inspectOutcome(
+                    snapshot.event.transcriptId,
+                    nextAt,
+                    this.workflow.lastProgress(active),
+                  ),
+                ).pipe(Effect.provide(layer)),
+              );
+        if (snapshot.event.kind === "retry" && !deletion)
+          this.workflow.queue({ kind: "indexing", phase: "preparing" }, true);
       }
     } catch (cause) {
       failureDetails ??= serviceErrorDetails(ServiceError({ operation: failureOperation, cause }));
-      failure = fail(snapshot, Date.now(), failureOperation);
+      if (retryAt !== undefined) {
+        failure = defer(snapshot, retryAt);
+        outcome = {
+          progress: this.workflow.lastProgress(active),
+          state: {
+            status: "waiting",
+            progress: this.workflow.lastProgress(active),
+            reason: "capacity",
+            nextAttemptAt: retryAt,
+          },
+        };
+      } else failure = fail(snapshot, Date.now(), failureOperation);
       emitMetric(
         "processor.error",
         {
@@ -284,7 +262,7 @@ export class TranscriptProcessor extends DurableObject<Env> {
       transcriptId: snapshot.event.transcriptId,
       action: active.kind,
       durationMs: Date.now() - alarmStartedAt,
-      status: failure ? "retrying" : (outcome?.state.status ?? "waiting"),
+      status: failure?.status === "retrying" ? "retrying" : (outcome?.state.status ?? "waiting"),
     });
   }
 
@@ -294,7 +272,7 @@ export class TranscriptProcessor extends DurableObject<Env> {
     outcome: ActionOutcome | null,
     nextAt: number | null,
     consumed: boolean,
-    failure: ReturnType<typeof fail> | null,
+    failure: ReturnType<typeof fail> | ReturnType<typeof defer> | null,
     moreCompaction: boolean,
   ) {
     await this.ctx.storage.transaction(async (tx) => {

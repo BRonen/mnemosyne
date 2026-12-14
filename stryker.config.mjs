@@ -1,0 +1,33 @@
+/** @type {import('@stryker-mutator/api/core').PartialStrykerOptions} */
+export default {
+  testRunner: "vitest",
+  plugins: ["@stryker-mutator/vitest-runner"],
+  vitest: { configFile: "vitest.config.ts" },
+  mutate: [
+    "src/server/query-engine/admission.ts",
+    "src/server/query-engine/state.ts",
+    "src/server/query-engine/processor.ts",
+    "src/server/query-engine/deletion.ts",
+  ],
+  concurrency: 4,
+  timeoutMS: 3000,
+  timeoutFactor: 2,
+  reporters: ["progress", "clear-text", "html", "json"],
+  clearTextReporter: { reportTests: false, reportMutants: false },
+  incrementalFile: "reports/mutation/incremental.json",
+  htmlReporter: { fileName: "reports/mutation/index.html" },
+  jsonReporter: { fileName: "reports/mutation/mutation.json" },
+  thresholds: { high: 90, low: 85, break: 85 },
+  ignorePatterns: [
+    ".devenv/**",
+    ".direnv/**",
+    ".wrangler/**",
+    ".astro/**",
+    "dist/**",
+    "reports/**",
+    "coverage/**",
+    ".dev.vars*",
+    ".env",
+    ".env.*",
+  ],
+};

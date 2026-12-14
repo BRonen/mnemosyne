@@ -1,7 +1,8 @@
 # Conversation Search
 
 Hybrid, semantic, and BM25 keyword search over conversation transcripts using Effect 4,
-Cloudflare Workers AI, Vectorize, D1/FTS5, and R2, served by a single Astro application
+Cloudflare Workers AI and R2, with PostgreSQL/pgvector/TIN search,
+served by a single Astro application
 on Cloudflare Workers. Upload complete UTF-8 text files through its API, which streams
 them into the R2 bucket using its binding. No R2 S3 credentials are needed.
 A SQLite-backed Durable Object per transcript starts splitting and indexing as soon as its upload finishes. Query endpoints return
@@ -13,8 +14,8 @@ answer with source passages and their exact byte ranges.
 1. `POST /uploads` accepts `{source, sizeBytes, sha256}` and returns an authenticated PUT path.
 2. `PUT /uploads/:transcriptId/content` persists a watch on its Durable Object, streams
    the file into the private R2 bucket, then sends another wakeup after R2 commits.
-3. Each transcript processor splits passages, saves them in R2, indexes their text
-   in D1, generates embeddings, and upserts vectors. Different transcripts process
+3. Each transcript processor splits passages and generates embeddings. Postgres
+   stores passage text and vectors together. Different transcripts process
    concurrently; steps for one transcript run sequentially through durable alarms.
 4. `GET /uploads/:transcriptId` reports progress.
 5. `POST /search` retrieves passages using `semantic`, `keyword`, or `hybrid` mode.
@@ -98,72 +99,129 @@ Requires Node.js 22.23.4+ and an R2-enabled Cloudflare account.
 
 ### Nix development shell
 
-The flake pins Node.js 22 and npm and supplies Git, curl, and jq. Enter it with
+The flake pins Node.js 22 and npm and supplies Git, curl, jq, k6, Docker's client and psql. Enter it with
 `nix develop --no-pure-eval`, or run `direnv allow` to use the existing `.envrc`.
 The project uses npm and `package-lock.json`; Wrangler comes from the project's
 dependencies.
 
 ```sh
-app-setup  # npm ci; creates .dev.vars.development only if missing
+app-setup  # npm ci, build the local database image, create missing secrets templates
 ```
 
-Complete the Cloudflare setup below before starting the app. Entering the shell
-does not install dependencies, provision resources, or apply migrations.
+Start a Docker daemon before `app-setup`. Set `API_TOKEN` in `.dev.vars.postgres`
+and authenticate Workers AI with `npx wrangler login`. Entering the shell does not
+install dependencies, provision resources, or apply migrations.
 
 ```sh
-devenv up  # starts Astro at http://127.0.0.1:8787
+devenv up  # starts Postgres on 5433 and Astro at http://127.0.0.1:8787
+# In another development shell, once Postgres is ready:
+npm run db:migrate
 app-check # formatting, lint, types, unit tests, build, and Wrangler dry run
+npm run test:postgres # disposable local database; AI is stubbed
 ```
 
 You can also start the process with `nix run .#devenv-up --no-pure-eval`.
 `npm run test:runtime` runs the local Worker and Durable Object integration tests
-separately. The app uses remote development AI, Vectorize, R2, and D1 bindings,
-while Durable Object state persists locally. Cloudflare setup and migrations
-remain explicit commands.
+separately. The default app uses local Postgres, R2 and Durable Objects. Workers AI
+remains remote and consumes Cloudflare quota; the automated tests stub AI.
+The database persists in Docker volume `mnemosyne-postgres-data`. Lead is not in
+the pinned nixpkgs, so devenv manages a container based on PlanetScale's pinned
+Lead image with pgvector added. No host Rust extension toolchain is needed.
 
-### Cloudflare setup
+### PostgreSQL search backend
 
-With `app-setup` already complete, skip `npm ci` and the secrets-template copy below.
-Otherwise, preserve any existing `.dev.vars.development` when copying the template.
+`npm run dev` selects Wrangler's `postgres` environment. All environments require
+`SEARCH_DB`; Postgres is the only search backend. Both Hyperdrive IDs are placeholders.
+Set the top-level ID to your actual production Hyperdrive resource before deploying.
+Local development uses `localConnectionString` and requires no remote database.
+
+Without Nix, start Docker and use:
 
 ```sh
 npm ci
+docker build -t mnemosyne-postgres:local postgres
+docker run --rm --name mnemosyne-postgres \
+  -p 127.0.0.1:5433:5432 \
+  -e POSTGRES_USER=mnemosyne -e POSTGRES_PASSWORD=local-development \
+  -e POSTGRES_DB=mnemosyne \
+  -v mnemosyne-postgres-data:/var/lib/postgresql mnemosyne-postgres:local
+# In another terminal:
+export DATABASE_URL='postgres://mnemosyne:local-development@127.0.0.1:5433/mnemosyne'
+npm run db:migrate
+# Create .dev.vars.postgres from .dev.vars.example if absent; set API_TOKEN.
 npx wrangler login
-npx wrangler r2 bucket create conversation-search-dev
-npx wrangler vectorize create conversation-search-dev --dimensions=384 --metric=cosine
-npx wrangler d1 create conversation-keywords-dev
-cp .dev.vars.example .dev.vars.development
-```
-
-Set `API_TOKEN` in `.dev.vars.development` to a random application authentication
-secret. It is the only application secret required. Wrangler handles your Cloudflare
-login; R2, Workers AI, Vectorize, and D1 are accessed through bindings.
-
-Copy the D1 command's returned `database_id` into the `KEYWORDS` entry under
-`env.development.d1_databases` in `wrangler.jsonc`. Database IDs are configuration,
-not secrets. The production configuration retains the existing deployment's resource IDs.
-For newly created resources, also update `bucket_name`, `index_name`, and `database_name`
-to match your chosen names. Existing deployments keep their current private resource identifiers.
-For a fresh database, apply all migrations before starting development. For an existing
-database, follow the guarded cutover below; migration 0005 refuses unadopted work:
-
-```sh
-npx wrangler d1 migrations apply KEYWORDS --env development --remote
-```
-
-The `DOCUMENTS` bucket binding in `wrangler.jsonc` selects the existing bucket for
-each environment. Existing private infrastructure identifiers are retained to preserve data;
-resource creation examples below use neutral names for new installations. There is no separate bucket-name variable
-or R2 account ID/access-key configuration.
-
-```sh
 npm run dev
 ```
 
-Workers AI, Vectorize, R2, and D1 are remote development bindings. Calls consume real
-Cloudflare quotas. Durable Object alarms run automatically in local development
-and production; no manual scheduled invocation is needed. Local actor state persists
-in Wrangler’s local storage while the transcript and index bindings remain remote.
+`postgres/0001_search.sql` installs `vector` and `tin`. PlanetScale's TIN provides
+BM25; [Lead](https://github.com/planetscale/lead) provides compatible local search
+syntax and ranking. Lead scans rather than using PlanetScale's production search
+index, so local timings are not production benchmarks. PostgreSQL's built-in
+`ts_rank` is not being substituted for BM25.
+
+Passage documents, 384-dimensional embeddings, ownership, deletion fences and
+search-result cache live in the `mnemosyne` schema. The adapter stages passages
+with a null vector, then publishes each batch in a transaction. Both retrieval
+paths exclude staged rows. TIN scores are negated at the service boundary to
+preserve the API's existing lower-is-better BM25 convention. Semantic search uses
+pgvector cosine distance and an HNSW index; hybrid fusion and citations are unchanged.
+
+The same hash-addressed Durable Object still owns processing/deletion events,
+typed status, alarms and retry payloads. R2 retains originals, upload/checkpoint
+metadata and embedding-cache objects. No lifecycle outbox moves into Postgres.
+Indexing and deletion acquire the same transaction-scoped transcript lock. A
+permanent fence prevents later writes from resurrecting deleted passages; deleting
+a passage removes its vector and keyword entry in one transaction. Ownership is
+retained to fence delayed embedding-cache writes. R2 originals survive deletion.
+
+Schema migrations are transactional, locked and checksummed; rerunning them is
+safe. `npm run test:postgres` creates and drops a separate local database and uses
+real PostgreSQL, workerd, SQLite Durable Objects, alarms and R2. Only AI is stubbed.
+The database role must have `CREATEDB` for that test. It rejects non-local hosts.
+
+#### Existing-data import and production cutover
+
+Production cutover is a separate operation. Before it, finish any legacy D1-to-DO
+state migration using the previous deployment, pause uploads/deletes/backfills and drain processing. Capture a
+consistent export containing **every owner and tombstone**, plus each live passage
+document and its original 384-dimensional vector. Keep the same DO namespace,
+R2 bucket, model, hashes and passage IDs. Importing vectors does not regenerate them.
+
+The resumable importer accepts NDJSON with these record shapes:
+
+```jsonc
+{"kind":"owner","id":"passage-id","transcriptId":"transcript-hash","embeddingKey":"existing-cache-key"}
+{"kind":"tombstone","transcriptId":"deleted-transcript-hash"}
+// document is the complete existing R2 chunks/<id>.json object;
+// values must contain all 384 finite, nonzero-vector components.
+{"kind":"passage","document":{"id":"...","model":"@cf/baai/bge-small-en-v1.5","text":"...","source":"...","reference":{"transcriptId":"...","objectKey":"...","etag":"...","startByte":0,"endByte":100}},"values":[0.1]}
+```
+
+The shortened vector above illustrates the shape only. Actual input is strict JSON
+per line, without comments. Keep the export immutable while importing. With a
+migration-role connection in `DATABASE_URL`:
+
+```sh
+npm run db:migrate
+npm run db:backfill -- /path/to/snapshot.ndjson
+```
+
+The importer parses the entire snapshot first, applies owners/fences before any
+passages, then checkpoints progress under the snapshot's SHA-256. Rerun the same
+command after interruption: writes committed before a lost checkpoint are safe to
+replay. The importer does not export Cloudflare resources or transfer DO/R2 state.
+Source-export completeness and paused writers must be verified before switching.
+
+For PlanetScale, apply migrations using an administrative migration connection,
+then use a restricted application role through a Cloudflare Hyperdrive binding
+named `SEARCH_DB`. **Disable Hyperdrive query caching**: the application manages
+cache invalidation and deletion visibility itself. Grant the app role schema usage
+and table SELECT/INSERT/UPDATE/DELETE; it needs no extension or schema-creation
+permissions. Replace the local placeholder with the real Hyperdrive configuration
+on the existing Worker, preserving its DO/R2 bindings. Compare passage counts,
+ownership, deletion fences and retrieval results before resuming writes. Do not
+remove D1/Vectorize resources until cutover has been verified. The old backend is no longer included in this codebase. Rollback to an older
+deployment after Postgres writes requires data reconciliation.
 
 ## Application structure
 
@@ -198,7 +256,8 @@ For a review, start at `src/server/api.ts` and follow the relevant operation int
 | `search.ts`       | Semantic/keyword retrieval, ranking, caching, passage and transcript responses     |
 | `answers.ts`      | Grounded answer generation and citation parsing                                    |
 | `chunking.ts`     | Token-aware passage boundaries and original byte offsets                           |
-| `services.ts`     | R2, AI/Vectorize, D1 adapters, and embedding reuse                                 |
+| `services.ts`     | R2, Workers AI, storage service contracts, and embedding reuse                     |
+| `postgres.ts`     | PostgreSQL passages, pgvector/TIN retrieval, cache, fences and import records      |
 | `state.ts`        | Batch/deletion schemas, checkpoints, compaction, and legacy-state adoption         |
 | `coordination.ts` | Durable Object dispatch/status, progress reporting, and Effect service composition |
 | `model.ts`        | Parsed domain values, errors, and deterministic content hashing                    |
@@ -254,7 +313,7 @@ it is not bundled, placed in URLs, or saved in browser storage. The page itself 
 while uploads and searches retain their existing bearer-token authentication.
 No new secrets, databases, domains, or CORS settings are needed.
 
-`npm run dev` starts the root Astro application with the `development` Wrangler
+`npm run dev` starts the root Astro application with the `postgres` Wrangler
 environment, hot reloading, and API routes at `http://localhost:8787`. Configure the
 development bindings described above first. No second server or API proxy is needed:
 
@@ -267,8 +326,8 @@ In agent terminals where Astro tries to background itself, use
 indexing automatically.
 
 Upload status refreshes every ten seconds for up to ten minutes, with a manual refresh
-button afterward. Closing the page does not stop indexing. A submitted transcript can
-appear in keyword search before Vectorize makes its semantic results visible.
+button afterward. Closing the page does not stop indexing. Postgres publishes
+passage text and vectors together, so both indexes see each committed batch.
 Generated answers include expandable cited passages. Full transcripts have a text preview
 and an exact `.txt` download; long previews are truncated without truncating the download.
 “All three” runs each endpoint independently and preserves successful responses if another
@@ -358,15 +417,11 @@ curl --fail-with-body \
 States: `waiting`, `processing`, `submitted`, or `failed`. The response includes
 `indexedPassages`, `nextByte`, `sizeBytes`, and an error message for permanent failures.
 `nextByte` is the next passage's start, including overlap; it is not a count of unique
-bytes indexed. `submitted` means all vectors were accepted by Vectorize, whose
-asynchronous indexing may take additional time before they appear in searches.
+bytes indexed. `submitted` means all passage batches committed in Postgres.
 Passages can become searchable before the whole transcript finishes.
-`indexedPassages` is the legacy name for the count submitted, not a count confirmed
-visible in Vectorize. New checkpoints also expose `lastVectorMutationId`, the receipt
-for the most recently submitted passage. Check `npx wrangler vectorize info <configured-index-name>`
-for the index's processed mutation and vector count. Indexing is asynchronous and
-can take several minutes; a successful upsert does not mean queries or the dashboard
-will immediately show the vector. Confirm visibility by searching for the passage.
+`indexedPassages` counts checkpointed passages. `lastVectorMutationId` retains its
+API name and now contains `postgres:committed`, a commit acknowledgement rather
+than an external index receipt. A batch commit makes both search paths visible.
 
 The response also includes `processor`, read from the same transcript’s Durable
 Object. Its scheduler status is `idle`, `scheduled`, `running`, or `retrying`.
@@ -398,7 +453,7 @@ remain compatible, with the latter removed by the existing compaction step.
 
 After changing the Drizzle table schema, run `npm run do:generate` and commit the
 generated SQL, journal, and `migrations.ts`. These are actor-local migrations, separate
-from `migrations/` for D1. Each actor applies them inside `blockConcurrencyWhile` on
+from `postgres/` for Postgres. Each actor applies them inside `blockConcurrencyWhile` on
 startup. Existing KV control records are adopted transactionally and replayed once
 to reconcile their action status; completed external work is safe to replay.
 
@@ -464,8 +519,8 @@ Every query endpoint accepts `mode: "semantic" | "keyword" | "hybrid"`.
 
 | Mode       | Retrieval                                              | Score                                   |
 | ---------- | ------------------------------------------------------ | --------------------------------------- |
-| `semantic` | Workers AI embeddings → Vectorize                      | `cosine`, higher is better              |
-| `keyword`  | D1 FTS5 with BM25, no embedding call                   | `bm25`, lower (more negative) is better |
+| `semantic` | Workers AI embeddings → pgvector                       | `cosine`, higher is better              |
+| `keyword`  | Postgres TIN BM25, no embedding call                   | `bm25`, lower (more negative) is better |
 | `hybrid`   | Both indexes concurrently, then Reciprocal Rank Fusion | `rrf`, higher is better                 |
 
 ```json
@@ -603,16 +658,17 @@ quality and resistance to instructions inside transcripts still need evaluation.
   received during external I/O. A watchdog is persisted before each step; unexpected
   failures reschedule with backoff capped at one hour, beyond the platform’s limited
   automatic alarm retries. Completed and permanently failed jobs go idle.
-- Create the batch intent in DO storage before preparing passages. Save passage
-  text in R2 and upsert D1 before embedding, so keyword search remains available
-  during AI outages. Save the completed manifest locally after the external writes
-  succeed. Losing that checkpoint repeats idempotent writes. The manifest holds
-  vector values and the next checkpoint; retries reuse it. No D1 outbox is used.
-- Save Vectorize's mutation receipt before advancing the R2 checkpoint. If checkpointing
-  fails, retry it without submitting the vectors again. If Vectorize accepted a request
-  but its response or receipt was lost, replay the same deterministic vector IDs.
+- Create the batch intent in DO storage before preparing passages. Stage passage
+  text and ownership in Postgres with set-based SQL, generate embeddings, and
+  persist the prepared batch in the DO. Unique uncached texts in a processing batch
+  are sent in one Workers AI call; response count, dimensions and finite values are
+  parsed before any result is stored. Cache keys and model/pooling are unchanged.
+  The Postgres transaction publishes vectors and keyword text together. Neither
+  retrieval branch exposes staged rows before their embeddings are ready.
+- Save the commit acknowledgement before advancing the R2 checkpoint. If a response
+  or checkpoint is lost, replay deterministic passage IDs and idempotent SQL writes.
   Delivery is **at least once with idempotent writes**, not an exactly-once transaction
-  across Cloudflare services. Accepted vectors can still take time to become searchable.
+  across Postgres, R2 and the Durable Object. Saved vectors avoid repeated inference.
 - Retry transient failures with exponential backoff and jitter: initially 45–60 seconds,
   capped at one hour, with eight automatic batch attempts. The alarm is scheduled
   for the due retry time. A terminated batch is reclaimed after its lease expires.
@@ -624,7 +680,7 @@ quality and resistance to instructions inside transcripts still need evaluation.
 
 `GET /uploads/:transcriptId` includes `indexingBatch` with its ID, state, attempt count,
 next retry time (Unix milliseconds), last operation error, and mutation receipt.
-A batch marked `complete` means its checkpoint was saved, not that Vectorize is visible.
+A batch marked `complete` has committed in Postgres and saved its checkpoint.
 To inspect failed work and requeue it after fixing the cause, use the authenticated routes:
 
 ```sh
@@ -648,7 +704,7 @@ retaining the saved manifest and receipt, then resumes processing. Duplicate que
 requests are safe; status may still show `failed` until the actor consumes the intent.
 Malformed originals cannot be repaired in place: upload a corrected transcript instead.
 
-R2 keys: `transcripts/` originals; `chunks/` passages; `jobs/` metadata and checkpoints;
+R2 keys: `transcripts/` originals; legacy `chunks/` objects; `jobs/` metadata and checkpoints;
 `batch-owners/` batch-to-transcript routing pointers (no execution payloads);
 `cache/embeddings/` vectors;
 `cache/embedding-locks/` short-lived coordination leases. Embeddings and completed
@@ -660,65 +716,57 @@ are not discovered. This prototype has one shared archive/API token, not tenant 
 
 ## Storage ownership
 
-| Store          | Responsibility                                                                                                                         |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Durable Object | Accepted watch/delete/retry intents, alarms, batch manifests and receipts, retry attempts, deletion checkpoints and terminal tombstone |
-| Vectorize      | Searchable passage embeddings                                                                                                          |
-| D1             | Keyword text/FTS5, passage ownership, small search tombstones, result-cache entries and invalidation generation                        |
-| R2             | Original files, derived passage JSON, upload metadata/checkpoints, embedding cache, batch routing pointers                             |
+| Store          | Responsibility                                                                                             |
+| -------------- | ---------------------------------------------------------------------------------------------------------- |
+| Durable Object | Watch/delete/retry intents, alarms, typed status, batch manifests, retry attempts and deletion checkpoints |
+| Postgres       | Passage documents and vectors, BM25 index, ownership, deletion fences, bounded result-cache entries        |
+| R2             | Original files, upload metadata/checkpoints, embedding cache and batch routing pointers                    |
 
-There is no D1 execution outbox or deletion-status table after migration 0005.
-D1 does **not** store the searchable embeddings. The R2 embedding cache also contains
-vectors, and a pending actor batch temporarily retains vectors for idempotent replay.
-Repeated watches are coalesced; deletion takes precedence over queued indexing/retry
-intent. These are durable workflow commands, not an unbounded audit log of HTTP calls.
+There are no D1 or Vectorize bindings, adapters or runtime fallbacks. The R2
+embedding cache and prepared DO batch may also contain vectors for inference reuse
+and retry. Repeated watches coalesce; deletion takes precedence over queued indexing.
+Existing DO state remains in the same namespace. Archives whose execution state is
+still in old D1 tables must migrate that state before this version is deployed;
+this version never reads those tables. See the production cutover section above.
 
-## Adopt existing jobs and remove D1 execution state
+## Shared admission control
 
-For an existing archive, pause mutation traffic (uploads, deletions, retries and
-backfills) and stop/drain old processors before adoption. When coming from cron,
-verify the schedule is disabled and allow at least sixteen minutes after the last
-possible scheduled invocation. Do not let an old writer run after state is copied.
+The `ADMISSION` binding addresses one SQLite-backed `AdmissionController` per
+Worker environment (`shared-v1`). It grants short-lived permits before opening a
+Postgres client or invoking embedding inference. The defaults in Wrangler are:
 
-1. Apply migrations through `0004_actor_state_cutover.sql`. Running the normal
-   `wrangler d1 migrations apply` command may then stop at 0005’s guard; this is
-   expected when legacy rows remain. Migration 0004 retains those rows and creates
-   the small search tombstones used by the new index fences.
-2. Deploy the new Worker. New traffic uses hash-addressed actors. Existing UUID
-   transcript IDs remain supported by their original actors; legacy files are not
-   renamed, rehashed or merged automatically.
-3. Call the authenticated resume endpoint, continuing through every metadata page:
+| Setting                         | Default | Meaning                                          |
+| ------------------------------- | ------- | ------------------------------------------------ |
+| `DATABASE_CONCURRENCY`          | 16      | Concurrent database operations/transactions      |
+| `EMBEDDING_CONCURRENCY`         | 8       | Concurrent embedding requests                    |
+| `EMBEDDING_REQUESTS_PER_MINUTE` | 2400    | Embedding requests in a rolling 60-second window |
 
-   ```sh
-   curl --fail-with-body "$BASE_URL/indexing/resume" \
-     -H "Authorization: Bearer $SEARCH_TOKEN" \
-     -H 'Content-Type: application/json' \
-     --data '{}'
-   ```
+Each embedding batch consumes one request allowance. Both ingestion and query
+embeddings use the same pool. These are configurable application limits, not a
+claim about a database's measured capacity. Other deployments sharing the same
+Cloudflare AI account need their own allocated budgets. Answer generation has a
+separate provider quota and is not included in the embedding pool.
 
-   The response is `{ "scheduled": 20, "cursor": "...", "complete": false }`.
-   Send each cursor as `{ "cursor": "..." }` until `complete` is true. This means
-   watches were accepted, not that import/indexing finished. Each actor imports at
-   most 20 legacy batches per alarm, preserving saved vector values, receipts,
-   leases, retry counts and deletion checkpoints before marking rows adopted.
-   Repeating a page or restarting during import is safe.
+Acquisition is durable and idempotent for a request ID. Release checks a unique
+grant token and lease expiry, so a delayed release cannot free a newer permit,
+even when both acquisitions happen in the same millisecond. Existing leases
+without tokens remain readable and can only be released as legacy leases. Operations receive
+a 25-second abort deadline; orphaned permits expire after 60 seconds. The controller
+stores bounded permit/rate state and no job payloads. It never queues transcript
+execution: the owning DO keeps its alarm, prepared payload and progress.
 
-4. Wait until this read-only query returns zero, then apply remaining migrations:
+Capacity denial schedules another attempt without using the batch's eight-error
+retry budget. Status reports `waiting` with reason `capacity`. HTTP operations that
+cannot proceed return 503 and `Retry-After`; hybrid search may still use a healthy
+branch. An unavailable controller fails closed. Permits stay held until the
+underlying operation settles, even if a caller stops waiting. Provider execution
+after a crash is not exactly-once; normal replay fences still protect stored data.
 
-   ```sql
-   SELECT (SELECT count(*) FROM indexing_batches WHERE do_migrated = 0)
-        + (SELECT count(*) FROM transcript_deletions WHERE do_migrated = 0)
-        AS remaining;
-   ```
-
-   Migration 0005 checks the same condition and aborts rather than discarding
-   unadopted work. It drops `indexing_batches` and `transcript_deletions`, leaving
-   keyword/search metadata intact. Resume mutation traffic after the cutover.
-
-Missing R2 job metadata for a legacy D1 row must be recovered before cleanup can
-pass its guard. Do not bypass the guard. Failed batches still need their explicit
-retry endpoint after adoption. The old R2 poller lease is unused, and rolling back
-to an old D1 writer after migration 0005 is unsupported.
+Apply `npm run db:migrate` for `0002_bounded_cache.sql`, which removes the old
+counter/triggers and replaces disposable cache rows. The Wrangler migration
+`v2-admission` creates the new controller namespace when deployed. Runtime tests
+use the real controller and database; offline schema/import CLI commands run
+serially outside the Worker admission pool and should run with writers paused.
 
 ## Query and embedding caches
 
@@ -729,37 +777,34 @@ invalid cached vectors are regenerated. Source IDs and original byte ranges stay
 when two transcripts contain identical text. A crash after AI inference but before the
 cache write can still repeat inference and its cost; provider calls are not exactly once.
 
-Search candidates and scores are cached in D1 for **15 seconds**, with at most **1,000
-entries**. Keys include the authorization scope, exact query, mode, topK, minimum score,
-embedding configuration, and an index generation counter. Keyword insert/update/delete
-triggers change that counter, invalidating older results. Vectorize visibility is
-asynchronous, so positive cached results can lag newly visible vectors by the TTL.
-Empty results and degraded hybrid results are never cached. Expired entries are pruned
-on writes; cache errors/timeouts fall back to normal retrieval.
+Search candidates and scores use fixed **15-second freshness windows**, with at
+most **1,000 hash-assigned slots** in Postgres. Keys include authorization scope,
+query parameters and the time window. Slots replace colliding cache entries; a
+collision is only a miss, never a wrong result. Expired rows are overwritten in
+place, so pruning does not require a shared lock or a growing expired-row backlog.
+There is no global generation counter or write-trigger invalidation. Newly indexed
+passages may take up to 15 seconds to appear in an already-cached query. Empty and
+degraded results are not cached; cache failures fall back to ordinary retrieval.
 
-Cached candidates are rehydrated from R2 on each request, preserving current passages
+Deletion visibility is stricter than freshness: every response hydrates documents
+and checks deletion state again. Cache writes acquire the same transcript locks as
+deletion, check permanent fences, and store indexed transcript dependencies. A
+committed deletion evicts only affected entries, and a late cache write cannot
+restore them. In-flight requests may already have read a passage before deletion.
+
+Cached candidates are rehydrated from Postgres on each request, preserving current passages
 and source references. All query endpoints share retrieval caching when their effective
 parameters match. Answers themselves are regenerated, not cached. These caches reduce
-AI/index calls but add R2/D1 operations and storage; they do not guarantee free usage.
+AI/index calls but add R2/Postgres operations and storage; they do not guarantee free usage.
 
 ## Backfill existing passages
 
-New passages populate both indexes automatically. For passages indexed before D1
-was added, apply the migration, then call this authenticated endpoint:
-
-```sh
-curl --fail-with-body http://localhost:8787/indexes/keyword/backfill \
-  -H "Authorization: Bearer $SEARCH_TOKEN" \
-  -H 'Content-Type: application/json' \
-  --data '{}'
-```
-
-It processes at most 20 R2 passage objects and returns `{ "indexed", "cursor", "complete" }`.
-If `complete` is false, send `{ "cursor": "<returned cursor>" }` on the next request
-until complete. Repeating a page is safe, including after a failure. Backfill keeps
-existing IDs, byte references and embeddings; it does not call Workers AI. It cannot
-recover missing R2 passage objects. While backfill runs, hybrid searches may use
-incomplete keyword coverage; semantic mode remains available independently.
+Use `npm run db:backfill -- snapshot.ndjson` for the migration of passage documents
+and existing vectors, as described above. New passages populate both indexes atomically.
+The retained `/indexes/keyword/backfill` compatibility endpoint scans legacy R2
+passage keys and checks corresponding already-imported Postgres documents. It does
+not migrate missing vectors or replace the offline importer; a fresh archive has
+no legacy keys to scan. TIN maintains keyword entries from the passage table.
 
 ## Remove a transcript from search
 
@@ -776,38 +821,38 @@ different file contents produce a different identity.
 1. Atomically persist the deletion event, local status, and alarm on the same
    hash-addressed actor as indexing. DELETE waits for that durable commit and returns
    202; it does not wait for cleanup. Search reads the actor’s tombstone and
-   filters the marked transcript even if Vectorize or a result cache still returns its
+   filters the marked transcript even if a result cache still returns its
    passage IDs. Requests already in progress may have read a result before deletion.
-2. The alarm persists a small D1 search fence and runs cleanup, allowing its current
+2. The alarm persists a permanent Postgres search fence and runs cleanup, allowing its current
    indexing step to finish first. New uploads use recorded passage ownership directly. Older uploads
    discover ownership in bounded R2 listing pages before cleanup.
 3. Persist a manifest of at most 20 passage IDs and embedding-cache keys. Delete those
-   vectors and save the mutation receipt; poll for their absence before advancing.
-4. Delete keyword rows (FTS triggers remove search entries), replace cached embedding
+   Postgres rows in a transaction, removing vector and keyword entries together.
+   Confirm their absence before advancing the durable checkpoint.
+4. Replace cached embedding
    values with content-free deletion markers, and remove the derived R2 passage JSON.
    Advance the manifest cursor only after all of that page's work succeeds.
 5. Remove pending indexing markers and actor-local batches (including saved embedding payloads),
-   clear the result cache, then record `complete`. The original file is never touched.
+   evict affected result-cache entries, then record `complete`. The original file is never touched.
 
 Every step tolerates repetition after a failed write or lost response. Revision-checked
 checkpoints prevent a stale error handler from reverting committed progress. Failures
 keep the current phase and retry automatically with backoff capped at one hour; inspect
 `error`, `attempts` (failure count), and `nextAttemptAt` in the status response. Each
-completed step schedules the next alarm immediately; Vectorize visibility checks
-wait one minute between polls. Recovery uses persisted state and watchdog alarms.
+completed step schedules the next alarm immediately. Recovery uses persisted state and watchdog alarms.
 
-The DO deletion record and D1 search fences/ownership records remain against indexing retries and keyword
-backfill. Search-result caches are globally invalidated; other transcripts remain indexed.
+The DO deletion record and Postgres search fences/ownership records remain against indexing retries and keyword
+backfill. Only caches referencing the deleted transcript are evicted; other transcripts remain indexed.
 Deletion status is read from DO storage; failed actor reads fail closed. The
-acknowledgment path does not write to D1. Asynchronous cleanup retries D1 outages.
-D1 retains only the search fence, not the deletion phase, cursor, attempts, or manifest.
+acknowledgment path does not write to Postgres. Asynchronous cleanup retries database outages.
+Postgres retains only the search fence, not the deletion phase, cursor, attempts, or manifest.
 Identical text shares an embedding-cache key, so deleting one owner evicts that shared
-cached value too. Other transcripts can still use their own Vectorize entries and generate
+cached value too. Other transcripts can still use their own Postgres passages and generate
 embeddings, but that text is no longer cached. Small R2 cache markers plus conditional
 writes prevent an in-flight request from restoring the deleted embedding values.
 
-Follow the cutover section above before dropping legacy state. Do not roll back to a D1
-outbox writer after cutover or to a writer that ignores deletion fences.
+Follow the cutover section before removing old resources. A rollback after new
+Postgres writes requires reconciliation; do not deploy a writer that ignores fences.
 
 ## Verification and deployment
 
@@ -820,86 +865,279 @@ npm run lint
 npm run cf-typegen
 npm run typecheck
 npm test
+npm run test:simulation
+npm run test:mutation
 npm run build:check
 npm run test:runtime
+npm run test:load
 ```
 
-Unit tests use in-memory services and the bundled tokenizer. The runtime smoke test
-uses the built Astro Worker in workerd, real local R2 and D1/FTS5, with AI/Vectorize
-stubbed; it makes no cloud calls. It checks the public Astro page, API routing and
-method handling, authenticated streaming uploads, short/oversized bodies, create-only writes,
-retries, resumable processing, status, original range reads,
-full-transcript streaming, changed/deleted originals, all three retrieval modes,
-FTS migrations and triggers, outbox batching/replay, embedding reuse, cache expiry,
-invalidation, capacity, fail-open behavior, fallback, backfill, thresholds, and answer routing.
-A second runtime test uses real SQLite Durable Objects and alarms. It verifies guarded
-legacy adoption, operation after dropping both D1 execution-state tables, hash verification,
-deduplication, concurrent uploads, duplicate watches during I/O, missed notifications,
-isolate restart recovery, explicit retry, and deletion during embedding. Deletion
-acknowledgment/status are also exercised with the HTTP Worker’s D1 binding disabled.
-LLM responses are stubbed, so this does not test live generation quality.
-Cloudflare services are not contacted by the smoke test. `build` compiles the app;
-`build:check` also runs a Wrangler deployment dry run. Neither publishes the app.
-Generate binding types whenever the Wrangler configuration changes.
+Unit tests use in-memory services and the bundled tokenizer. `test:runtime` (also
+available as `test:postgres`) starts workerd with real PostgreSQL/pgvector/Lead,
+SQLite Durable Objects, alarms and local R2. It creates and drops a disposable local
+database. AI is stubbed, so tests do not contact cloud services or measure live
+answer quality. Tests cover uploads, all retrieval modes, byte citations, durable
+restart, retry without repeat inference, deletion races, cache fencing and import replay.
+The SQL fault tests force a second-row failure to check transaction rollback, lose
+a successful COMMIT's client acknowledgement before replay, and use lock barriers
+to exercise both orderings of cache writes racing deletion. They also cover cache
+window boundaries, slot collisions, real database cancellation, concurrent admission
+bursts, and restart recovery while database capacity is exhausted.
 
-For an explicit live smoke test, put the deployed application's `API_TOKEN` in the
-ignored `.dev.vars` file, then run:
+`test:simulation` uses fast-check with fixed default seeds (also included in
+`npm test`). Four generated properties run 600 scenarios by default, with explicit
+regressions for stale release tokens, legacy leases, and remote writes completing
+after deletion. The lifecycle driver executes the real processing/deletion engine,
+batch persistence and state transitions against simulated external services.
+Admission tests execute the same transaction functions as the Durable Object.
+Time, IDs, retry jitter and service completion order are controlled; commits and
+acknowledgements can fail separately. A crash interrupts execution while retaining
+committed storage; delayed remote writes can finish after restart. Generated
+operations include duplicate watches, deletion, retry, stale writes, and recovery.
+
+Checks cover monotonic checkpoints, publication before checkpoint advancement,
+prepared-payload retention and inference reuse, deletion visibility, retained
+originals, permit/rate limits and stale-token fencing. Recovery checks assume faults
+stop, alarms are delivered fairly, and exhausted batches receive an explicit retry.
+The simulator models the platform driver and storage contracts; real alarm, SQL
+transaction, locking and provider behavior still need the integration tests.
+
+Increase exploration or replay a failure using the printed seed and path. Select
+the failing property with `-t` because each property has its own generated input:
+
+```sh
+FC_RUNS=1000 npm run test:simulation
+# Replay the admission sequence that exposed the same-millisecond release bug:
+FC_SEED=711959 FC_PATH='109:4:2:3:9:15:19:25:24:27:27:31:33:33:28:28:33:33:34:18:18:18' \
+  npm run test:simulation -- -t 'preserves caps'
+```
+
+fast-check shrinks failing sequences and prints replay information; lifecycle
+failures also include the applied fault trace. Replay depends on keeping the
+generator and fast-check version unchanged, so the reduced bug scenario is also
+kept as a named regression test.
+
+`test:mutation` uses Stryker with the Vitest suite, including deterministic
+simulations, to check whether tests detect deliberate changes to admission,
+batch persistence/checkpoints, processing and deletion. It runs four workers;
+the full run takes several minutes and does not require PostgreSQL or cloud
+credentials. This scope does not mutate the SQL adapter, platform bindings or
+frontend, and does not replace `test:runtime` or `test:load`.
+The command fails below an 85% mutation score. This is a regression floor,
+not a completeness target; surviving and uncovered mutations remain visible.
+
+Open `reports/mutation/index.html` to inspect surviving and uncovered mutations;
+the machine-readable report is `reports/mutation/mutation.json`. Reports and
+Stryker's temporary copies are ignored by Git, formatting and linting. Local
+secrets and generated build/runtime directories are excluded from those copies.
+Survivors need review: some expose missing assertions, while others are equivalent
+changes or diagnostics that do not affect behavior.
+
+The default command runs the full scope. For faster iteration, opt into incremental
+results; always use a fresh run before judging remaining survivors or raising the
+threshold, including after test changes. The survivor review found cached static
+mutations (functions selected at module initialization) that a fresh run correctly
+detected with existing tests. Dependency, configuration and test-helper changes also
+require a fresh run:
+
+```sh
+npm run test:mutation -- --incremental
+npm run test:mutation -- --incremental --force
+```
+
+The survivor review added direct checks for status reporting, alarm deadlines,
+capacity waits at the retry limit, legacy lease fencing, checkpoint conflicts,
+intermediate-batch recovery, bounded R2 reads, submission metrics, legacy deletion
+discovery, and deletion-state replay. No files or mutation categories were excluded
+to raise the score. Remaining mutations are not all considered harmless:
+
+| Remaining category                                                                  | Review decision                                                                                                                                       |
+| ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Log/error wording and internal Effect service names                                 | Lower priority; assert stable error codes, statuses and metric fields rather than every diagnostic string.                                            |
+| Unused `Effect.forEach` return values and redundant guards implied by parsed states | Behavior-preserving under the current contracts; retain them in the report instead of adding artificial assertions.                                   |
+| Persisted hash versions and the compaction marker key                               | Still open: need compatibility fixtures from an older persisted snapshot. A consistent rename within one test run does not establish upgrade safety.  |
+| Malformed persisted deletion fields and vector-ID prefixes/suffixes                 | Covered by focused boundary tests: reject invalid phase data, counters, cleanup keys, manifests and vector IDs before execution or checkpoint writes. |
+| Unexpected chunker exceptions and vanished local records                            | Still open: distinguish unreachable states from storage-contract gaps using focused fault tests or the real runtime.                                  |
+
+Deletion state is an Effect tagged union with phase-specific requirements. Cleanup
+phases require a nonempty manifest and removal receipt; finalization and completion
+require an empty manifest. The engine uses parsed items, while the storage/RPC codec
+preserves the existing JSON-string representation, so valid legacy records need no
+migration. Malformed records are rejected and retained for diagnosis, never silently
+reset or treated as completed.
+
+Checkpoint writes also enforce legal transitions, immutable in-flight manifests,
+receipt continuity and exact passage-count/cursor advancement after cleanup. These
+checks run inside the existing revision-checked transaction, preserving replay after
+lost acknowledgements. Batch counters, prepared vector IDs, latest-batch pointers
+and compaction cursors are parsed at their persistence boundaries.
+
+Mutation scores cover the configured Vitest scope, not the separate PostgreSQL/
+workerd integration suite. A surviving mutation is a review item, not proof of a
+production bug or permission to remove a defensive check.
+
+`test:load` runs that suite followed by a bounded mixed workload: 24 multi-batch
+transcripts (six lifecycle workers), eight deletions, duplicate upload requests,
+and 240 searches with concurrency eight. It uses the real local database, DOs and
+R2, with synthetic 150 ms embedding responses and a two-request embedding cap.
+The workload has a 120-second deadline; it drains every job without accelerating
+alarms, checks exact passage bytes/coverage and retained originals, and rejects
+unexpected server errors, exhausted retries or deleted search results. Its
+`LOAD_RESULT` JSON reports latency percentiles, backpressure, degraded hybrid
+responses, completion time and observed concurrency. These local timings are
+regression measurements, not a production capacity estimate. Both suites require
+the local PostgreSQL service described above and refuse remote database hosts.
+
+`build:check` builds and runs a deployment dry run; it does not publish the app.
+
+### Comparing query backends with k6
+
+The Nix development shell includes k6. Outside that shell,
+install [k6](https://grafana.com/docs/k6/latest/set-up/install-k6/).
+Run the same script against the currently deployed D1/Vectorize version, replace
+it with PostgreSQL, then run again at the same `BASE_URL` (the origin, without an
+API path). Keep `API_TOKEN` unchanged unless you rotate it during deployment.
+The `backend` tag labels the results; it does not change the requests or workload.
+
+#### Run remotely on Grafana Cloud Free
+
+As of December 11, 2026, [Grafana Cloud Free](https://grafana.com/pricing/)
+includes 500 virtual-user hours (VUH) per month with no credit card required.
+Choose the **Free** plan, not Pro. The script cannot select or enforce an account's
+billing plan. Under the current [VUH calculation](https://grafana.com/docs/grafana-cloud/platform/pricing-and-usage/performance-testing/),
+this four-user run uses the 1 VUH minimum, or about 2 VUH for both backends.
+Application requests still consume Cloudflare, PlanetScale and Workers AI quotas.
+
+1. Create a Grafana Cloud Free account and open **Testing & synthetics → Performance**.
+   Create/select a project. In **Configuration → Stack limits**, confirm the Free
+   plan and remaining quota. Project limits can cap usage at 10 VUH/month, four
+   VUs per test and six minutes per test, allowing this workload including its
+   30-second finish period.
+2. Create a Grafana Cloud k6 token using the
+   [CLI authentication instructions](https://grafana.com/docs/k6/latest/reference/cloud-commands/).
+   Run `k6 cloud login` and supply the token and stack when prompted. This token
+   authenticates to Grafana; it is separate from the application's bearer token.
+   To select a non-default project, set `K6_CLOUD_PROJECT_ID` to its numeric ID;
+   `k6 cloud project list` lists available projects.
+3. In **Performance → Configuration → Execution resources → Environment variables**,
+   set `API_TOKEN` to the D1/Vectorize deployment's application token. Grafana stores
+   this value encrypted and supplies it to the remote runner. Then run:
+
+```sh
+npm run test:load:queries:cloud -- -e BASE_URL=https://query.bronen.dev --tag backend=d1-vectorize
+```
+
+4. Wait for the baseline run to finish and save its result URL and deployed version.
+   Deploy the PostgreSQL version to the same URL and finish importing/indexing the
+   same dataset. Once it is queryable, repeat with the same cache preparation.
+   Update Grafana's `API_TOKEN` only if the deployment changed the token, then run:
+
+```sh
+npm run test:load:queries:cloud -- -e BASE_URL=https://query.bronen.dev --tag backend=postgres
+```
+
+The command uploads the script and runs it on Grafana's infrastructure, with
+100% of traffic pinned to the [São Paulo public load zone](https://grafana.com/docs/grafana-cloud/observe-and-act/testing/k6/author-run/use-load-zones/).
+Both runs appear under `mnemosyne-query-comparison`; each run's note records the
+target origin. Follow the result URL printed by k6 to compare runs and filter
+metrics by `backend`, `endpoint` and `mode`. Keep the zone and workload unchanged
+between runs. The two versions do not need to be running at the same time.
+
+The cloud command explicitly excludes local environment variables. Pass the
+non-secret `BASE_URL` using `-e` as shown; a shell-only `BASE_URL=...` assignment
+will not reach the cloud runner. Keep `API_TOKEN` in
+[Grafana's cloud environment variables](https://grafana.com/docs/grafana-cloud/observe-and-act/testing/k6/author-run/cloud-scripting-extras/cloud-environment-variables/):
+passing it with `-e` would embed it as plain data in the uploaded archive. Token
+validation happens in `setup()` on the runner so local archiving needs no app token.
+The script does not log tokens or response bodies. Do not add `--local-execution`
+or `--out cloud`; those run traffic locally instead of using hosted generators.
+
+#### Run locally
+
+```sh
+# Before replacing the deployed version:
+BASE_URL=https://query.bronen.dev API_TOKEN="$TOKEN" npm run test:load:queries -- --tag backend=d1-vectorize
+# After deploying PostgreSQL and making the same dataset queryable:
+BASE_URL=https://query.bronen.dev API_TOKEN="$TOKEN" npm run test:load:queries -- --tag backend=postgres
+```
+
+#### Workload and interpretation
+
+`test/query-load.k6.js` uses 12 fixed questions about the sample post-mortems,
+all three modes (`semantic`, `keyword`, `hybrid`), and all three endpoints
+(`/search/passages`, `/search/transcript`, `/search/answer`). Four concurrent
+virtual users complete the same 108 combinations three times: 324 requests,
+including 108 answer-generation requests. There is a five-minute limit plus
+30 seconds to finish in-flight requests. The script neither changes transcripts
+nor retries requests. It uses the endpoints' normal score cutoffs and caching.
+
+Ensure both deployments have the same fully indexed dataset. Use the same cloud
+load zone (or the same machine for local runs) and cache preparation for both; repeated queries exercise
+normal cache reuse, so this is an end-to-end comparison, not an uncached database
+benchmark. Request counts and combinations match; concurrent completion order
+and cache hit rates may differ. This fixed-concurrency run measures throughput
+and latency at that load, not maximum capacity. A before/after comparison can
+also reflect changes in background traffic or provider conditions; repeat runs
+on each version before replacing it to estimate that variation.
+
+The summary includes median (p50), p95 and p99 successful response times for every
+endpoint/mode pair, HTTP error rate, throughput, 503 backpressure, degraded
+retrieval and empty results. Answer timings include model generation; compare
+them separately from passages and transcript downloads. Successful timing metrics
+exclude malformed and degraded responses. Empty passage results and valid
+`no_matches`/`insufficient_context` answers are counted but do not fail the run;
+compare their frequency too. Transcript 404s are failures for this known dataset.
+This checks response structure, not relevance or citation accuracy.
+
+Incomplete workloads, HTTP errors (including 503s), malformed responses or
+degraded retrieval produce a nonzero exit code. No latency target is imposed
+before establishing a baseline. For local runs, to save tagged measurements for later analysis,
+append `--out json=/tmp/d1-vectorize-load.json` to the first local command and
+`--out json=/tmp/postgres-load.json` to the second (after the existing `--`). These contain metrics, not
+authorization headers or response bodies. k6 is a separate executable; no npm
+dependency or build is required.
+
+For a fresh production deployment:
+
+1. Create a PlanetScale Postgres database with pgvector and TIN support.
+2. Set `DATABASE_URL` to its migration-role connection and run `npm run db:migrate`.
+3. Create a Hyperdrive resource for the application-role connection with query caching
+   disabled. Set its ID in the top-level `hyperdrive` entry in `wrangler.jsonc`.
+4. Create/select the R2 bucket named by `DOCUMENTS`. Keep the existing bucket and DO
+   namespace when migrating an archive, and complete the import/cutover procedure first.
+5. Set the bearer token and deploy:
+
+```sh
+npx wrangler secret put API_TOKEN --env=
+npm run deploy
+```
+
+Wrangler creates the SQLite Durable Object namespace through the existing migration.
+There is no cron. Throughput is bounded by Postgres capacity, Hyperdrive's pool,
+Workers AI and account limits. Model, pooling or chunker changes require a deliberate reindex.
+
+An explicitly requested live check can use:
 
 ```sh
 SEARCH_URL=https://query.bronen.dev npm run test:live
 ```
 
-This uses real services and leaves one small synthetic transcript in the archive.
-It verifies authentication, asynchronous indexing, all search modes, exact UTF-8 ranges,
-full transcript retrieval, and a cited answer. It waits up to ten minutes for Vectorize
-visibility separately from indexing completion. It is not part of the local test suite.
-Development has `routes: []` so deploying that environment cannot claim the production domain.
+It reads the token from ignored `.dev.vars`, uses real services, and leaves a small
+synthetic transcript. Production credentials and a real Hyperdrive ID are required;
+the committed placeholders support local development and dry runs only.
 
-```sh
-npx wrangler r2 bucket create conversation-search
-npx wrangler vectorize create conversation-search --dimensions=384 --metric=cosine
-npx wrangler d1 create conversation-keywords
-```
-
-Fresh databases can apply migrations 0001–0005 together. Existing installations must
-follow the guarded cutover section: 0004 prepares adoption and 0005 drops the old
-execution-state tables only after import. Search data and archived originals remain.
-
-Copy the returned `database_id` into the top-level `d1_databases` entry for
-`KEYWORDS` in `wrangler.jsonc`. For a fresh database, apply migrations and deploy:
-
-```sh
-npx wrangler d1 migrations apply KEYWORDS --env= --remote
-npx wrangler secret put API_TOKEN --env=
-npm run deploy
-```
-
-Use a current-generation Vectorize index and the production R2/D1 bindings.
-D1 storage, reads, and writes add usage alongside the existing Cloudflare services.
-Wrangler creates the SQLite Durable Object namespace through migration
-`v1-transcript-processor`; `TRANSCRIPT_JOBS` is bound in both environments. The cron
-trigger list is empty. Scaling occurs across transcripts, but Workers AI, Vectorize,
-D1 and account limits still bound throughput. There is no global admission limiter;
-measure those limits before running a large burst. Batch size stays small. Tokenization
-and Effect processing still use CPU, so measure deployed CPU usage against the Workers
-Free limit before increasing the batch size. Free-tier capacity and cost are not
-enforced by this app. Model, pooling, or chunker changes need a deliberate reindex;
-do not switch those midway through processing an archive.
-
-References: [D1 FTS5 support](https://developers.cloudflare.com/d1/sql-api/sql-statements/),
-[SQLite BM25](https://www.sqlite.org/fts5.html#the_bm25_function),
-[RRF](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/reciprocal-rank-fusion),
+References: [PlanetScale search](https://planetscale.com/docs/postgres/search),
+[Hyperdrive](https://developers.cloudflare.com/hyperdrive/),
 [R2 bindings](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/),
-[Durable Object alarms](https://developers.cloudflare.com/durable-objects/api/alarms/),
-[BGE model](https://developers.cloudflare.com/workers-ai/models/bge-small-en-v1.5/).
+[Durable Object alarms](https://developers.cloudflare.com/durable-objects/api/alarms/).
 
 ## Operational status and metrics
 
 The upload UI now displays the actor's current phase, automatic retry timing, queued
 removal, and stalled-processing warnings. Expand **Processing details** to see all
 current actions. Manual refresh remains available after completion or failure.
-Submission is still distinct from confirmed semantic visibility; the UI does not
-claim that Vectorize queries are ready merely because an upsert was accepted.
+The completed state reports that passages are ready to search after the Postgres
+commit and indexing checkpoint have succeeded.
 
 `GET /uploads/:transcriptId` also exposes:
 
@@ -961,4 +1199,4 @@ completed records in resumable pages of 32 on activation, using their existing a
 The one-time compaction resumes from a durable cursor and does not overwrite a
 pending processing alarm. Dormant actors compact when next activated; there is no
 immediate archive-wide storage sweep. Imported legacy completed batches are compacted
-as they are adopted. No D1 or Drizzle table migration is needed for this update.
+as they are adopted. No Postgres or Drizzle table migration is needed for this update.

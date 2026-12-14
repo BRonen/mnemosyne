@@ -37,7 +37,7 @@ export const describeAction = (action: Action, now: number) =>
     queued: () => "Queued",
     running: (state) => phases[state.progress.phase],
     waiting: (state) =>
-      `${state.reason === "upload" ? "Waiting for the upload to finish" : state.reason === "lease" ? "Waiting to resume safely" : phases[state.progress.phase]}. ${retryTime(state.nextAttemptAt, now)}`,
+      `${state.reason === "capacity" ? "Waiting for shared processing capacity" : state.reason === "upload" ? "Waiting for the upload to finish" : state.reason === "lease" ? "Waiting to resume safely" : phases[state.progress.phase]}. ${retryTime(state.nextAttemptAt, now)}`,
     retrying: (state) =>
       `${phases[state.progress.phase]} paused after an error. ${retryTime(state.nextAttemptAt, now)}`,
     succeeded: () => "Complete",
@@ -75,13 +75,13 @@ export const uploadPresentation = (job: UploadStatus, now = Date.now()) => {
           : failed
             ? "Indexing failed. A retry is required."
             : submitted
-              ? `Submitted ${job.indexedPassages} passage${job.indexedPassages === 1 ? "" : "s"}. Semantic search visibility is not yet confirmed.`
+              ? `Indexed ${job.indexedPassages} passage${job.indexedPassages === 1 ? "" : "s"}. Ready to search.`
               : job.status === "waiting"
                 ? "Waiting for processing to start…"
-                : `Indexing… ${job.indexedPassages} passages submitted so far.`;
+                : `Indexing… ${job.indexedPassages} passages indexed so far.`;
   if (stuck) message = `Processing needs attention. ${message}`;
   const details = actions.map((action) => describeAction(action, now));
-  if (!removed) details.push(`${job.indexedPassages} passages submitted so far.`);
+  if (!removed) details.push(`${job.indexedPassages} passages indexed so far.`);
   if (job.uploadToSubmissionMs !== undefined)
     details.push(`Upload to submission: ${(job.uploadToSubmissionMs / 1000).toFixed(1)}s.`);
   for (const issue of job.processor.health?.issues ?? [])

@@ -11,6 +11,8 @@
     "coverage/",
     "worker-configuration.d.ts",
     "src/server/query-engine/tokenizer/",
-    ".astro/"
+    ".astro/",
+    ".stryker-tmp/",
+    "reports/mutation/"
   ]
 }

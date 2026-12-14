@@ -10,7 +10,6 @@ import {
   hash,
 } from "./model";
 import {
-  PassageOwners,
   DeletionWriter,
   BatchPayload,
   MAX_ATTEMPTS,
@@ -19,14 +18,7 @@ import {
   type LeasedBatch,
   DeletionReader,
 } from "./state";
-import {
-  Documents,
-  Vectors,
-  KeywordIndex,
-  ObjectStore,
-  cachedEmbed,
-  embeddingCacheKey,
-} from "./services";
+import { Documents, Vectors, ObjectStore, cachedEmbedMany, embeddingCacheKey } from "./services";
 import { emitMetric } from "../telemetry";
 import { reportProgress } from "./coordination";
 import { Effect, Schema } from "effect";
@@ -46,24 +38,7 @@ const preparePassage = (input: Omit<Document, "id" | "model">) =>
       input.text,
     ]);
     const document: Document = { id, model: EMBEDDING_MODEL, ...input };
-    if (document.reference) {
-      const deletions = yield* DeletionReader;
-      const owners = yield* PassageOwners;
-      yield* owners.register(
-        id,
-        document.reference.transcriptId,
-        yield* embeddingCacheKey(document.text),
-      );
-      if (yield* deletions.get(document.reference.transcriptId))
-        return yield* Effect.fail(
-          ServiceError({ operation: "Indexing.transcriptDeleted", retryable: false }),
-        );
-    }
-    yield* Documents.use((documents) => documents.put(document));
-    yield* KeywordIndex.use((keywords) => keywords.upsert(id, input.text));
-    yield* reportProgress({ kind: "indexing", phase: "embedding" });
-    const values = yield* cachedEmbed(input.text);
-    return { id, values };
+    return { document, embeddingKey: yield* embeddingCacheKey(document.text) };
   });
 
 type Store = typeof ObjectStore.Service;
@@ -106,13 +81,13 @@ const prepareBatch = (
       uploadedAt: initialJob.uploadedAt ?? uploadedAt,
       status: "processing",
     };
-    const vectors: Array<BatchPayload["vectors"][number]> = [];
+    const passages: Array<Effect.Success<ReturnType<typeof preparePassage>>> = [];
     for (let index = 0; index < MAX_PASSAGES_PER_BATCH && job.nextByte < job.sizeBytes; index++) {
       yield* reportProgress({ kind: "indexing", phase: "preparing" });
       const passage = yield* readPassage(store, job, sourceEtag);
       const hasText = /\S/.test(passage.text);
       if (hasText) {
-        vectors.push(
+        passages.push(
           yield* preparePassage({
             text: passage.text,
             source: job.source,
@@ -134,6 +109,17 @@ const prepareBatch = (
         status: passage.endByte === job.sizeBytes ? "submitted" : "processing",
       };
     }
+    yield* Documents.use((documents) => documents.stageMany(passages));
+    if (yield* DeletionReader.use((deletions) => deletions.get(job.id)))
+      return yield* Effect.fail(
+        ServiceError({ operation: "Indexing.transcriptDeleted", retryable: false }),
+      );
+    yield* reportProgress({ kind: "indexing", phase: "embedding" });
+    const values = yield* cachedEmbedMany(passages.map((passage) => passage.document.text));
+    const vectors = passages.map((passage, index) => ({
+      id: passage.document.id,
+      values: values[index]!,
+    }));
     const payload: BatchPayload = { checkpoint: job, vectors };
     yield* Outbox.use((outbox) => outbox.prepare(batch, payload));
     return payload;
@@ -353,22 +339,29 @@ export const inspectOutcome = (id: string, nextAt: number | null, observed: Prog
       const state: ActionState =
         deletion.phase === "complete"
           ? { status: "succeeded", completedAt: now }
-          : deletion.last_error
+          : deletion.last_error === "Admission.capacity"
             ? {
-                status: "retrying",
-                progress,
-                error: deletion.last_error,
-                nextAttemptAt: deletion.next_attempt_at,
-              }
-            : {
                 status: "waiting",
                 progress,
-                reason:
-                  deletion.phase === "confirming" && deletion.next_attempt_at > now
-                    ? "vector_visibility"
-                    : "next_step",
-                nextAttemptAt: nextAt ?? now,
-              };
+                reason: "capacity",
+                nextAttemptAt: deletion.next_attempt_at,
+              }
+            : deletion.last_error
+              ? {
+                  status: "retrying",
+                  progress,
+                  error: deletion.last_error,
+                  nextAttemptAt: deletion.next_attempt_at,
+                }
+              : {
+                  status: "waiting",
+                  progress,
+                  reason:
+                    deletion.phase === "confirming" && deletion.next_attempt_at > now
+                      ? "vector_visibility"
+                      : "next_step",
+                  nextAttemptAt: nextAt ?? now,
+                };
       return { progress, state } satisfies ActionOutcome;
     }
     const batch = yield* Outbox.use((service) => service.forJob(id));
@@ -387,23 +380,30 @@ export const inspectOutcome = (id: string, nextAt: number | null, observed: Prog
           }
         : nextAt === null && job.status === "submitted"
           ? { status: "succeeded", completedAt: now }
-          : batch?.state === "pending" && batch.last_error
+          : batch?.state === "pending" && batch.last_error === "Admission.capacity"
             ? {
-                status: "retrying",
-                progress,
-                error: batch.last_error,
-                nextAttemptAt: batch.next_attempt_at,
-              }
-            : {
                 status: "waiting",
                 progress,
-                nextAttemptAt: nextAt ?? now,
-                reason:
-                  batch?.state === "leased"
-                    ? "lease"
-                    : progress.phase === "waiting_for_upload"
-                      ? "upload"
-                      : "next_step",
-              };
+                reason: "capacity",
+                nextAttemptAt: batch.next_attempt_at,
+              }
+            : batch?.state === "pending" && batch.last_error
+              ? {
+                  status: "retrying",
+                  progress,
+                  error: batch.last_error,
+                  nextAttemptAt: batch.next_attempt_at,
+                }
+              : {
+                  status: "waiting",
+                  progress,
+                  nextAttemptAt: nextAt ?? now,
+                  reason:
+                    batch?.state === "leased"
+                      ? "lease"
+                      : progress.phase === "waiting_for_upload"
+                        ? "upload"
+                        : "next_step",
+                };
     return { progress, state } satisfies ActionOutcome;
   });

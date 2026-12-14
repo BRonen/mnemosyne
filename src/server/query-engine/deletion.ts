@@ -1,12 +1,5 @@
 import { serviceErrorDetails, Document, HttpError, ServiceError } from "./model";
-import {
-  PassageOwners,
-  DeletionWriter,
-  DeletionReader,
-  DeletionItems,
-  deletionSummary,
-  type Deletion,
-} from "./state";
+import { PassageOwners, DeletionWriter, DeletionReader, Deletion, deletionSummary } from "./state";
 import { reportProgress, TranscriptScheduler } from "./coordination";
 import { Effect, Schema } from "effect";
 import { ObjectStore, Vectors, embeddingCacheKey } from "./services";
@@ -21,7 +14,7 @@ export const requestDeletion = (id: string) =>
     if (!(yield* store.head(jobKey(id))))
       return yield* Effect.fail(HttpError({ status: 404, message: "Transcript not found" }));
     // Persist the event and local deletion status synchronously. External
-    // cleanup and the D1 search fence are handled asynchronously by the alarm.
+    // cleanup and the search fence are handled asynchronously by the alarm.
     yield* TranscriptScheduler.use((scheduler) =>
       scheduler.watch({ kind: "delete", transcriptId: id }),
     );
@@ -47,24 +40,19 @@ const step = (row: Deletion) =>
     yield* reportProgress({ kind: "deletion", phase: row.phase });
     const deletions = yield* DeletionWriter;
     const store = yield* ObjectStore;
-    const advance = (patch: Partial<Deletion>) =>
+    const advance = (next: Deletion) =>
       deletions.save(row, {
-        ...row,
+        ...next,
         last_error: null,
         next_attempt_at: 0,
-        ...patch,
       });
-    const items = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(DeletionItems))(
-      row.items,
-    ).pipe(
-      Effect.mapError((cause) => ServiceError({ operation: "Deletion.invalidManifest", cause })),
-    );
+    const items = row.items;
     const ids = items.map((item) => item.id);
     switch (row.phase) {
       case "discovering": {
         const jobObject = yield* store.read(jobKey(row.transcript_id));
         if (jobObject && (yield* decodeJob(jobObject)).ownershipTracked)
-          return yield* advance({ phase: "vectors", cursor: null });
+          return yield* advance({ ...row, phase: "vectors", cursor: null });
         // Older uploads predate passage_owners. Scan bounded pages once per
         // deletion, registering ownership before deleting any passage documents.
         const page = yield* store.list("chunks/", row.cursor ?? undefined, 20);
@@ -91,6 +79,7 @@ const step = (row: Deletion) =>
           { concurrency: 1, discard: true },
         );
         return yield* advance({
+          ...row,
           phase: page.cursor ? "discovering" : "vectors",
           cursor: page.cursor ?? null,
         });
@@ -98,25 +87,38 @@ const step = (row: Deletion) =>
       case "vectors": {
         if (!items.length) {
           const page = yield* deletions.page(row.transcript_id, row.cursor);
-          // Persist the exact cleanup manifest BEFORE touching Vectorize/R2.
+          // Persist the exact cleanup manifest BEFORE touching Postgres/R2.
           return yield* advance(
-            page.length ? { items: JSON.stringify(page) } : { phase: "finalizing" },
+            page.length ? { ...row, items: page } : { ...row, phase: "finalizing", items: [] },
           );
         }
         const mutationId = yield* Vectors.use((vectors) => vectors.remove(ids));
-        return yield* advance({ phase: "confirming", mutation_id: mutationId });
+        const next = yield* Schema.decodeUnknownEffect(Deletion.cases.confirming)({
+          ...row,
+          phase: "confirming",
+          mutation_id: mutationId,
+        }).pipe(
+          Effect.mapError((cause) =>
+            ServiceError({ operation: "Deletion.invalidManifest", cause }),
+          ),
+        );
+        return yield* advance(next);
       }
       case "confirming": {
         const remaining = yield* Vectors.use((vectors) => vectors.existing(ids));
-        // Vectorize acknowledges deletion asynchronously. Keep the same receipt
-        // and poll, rather than submitting a fresh mutation on every alarm.
-        return yield* advance(
-          remaining.length ? { next_attempt_at: Date.now() + 60_000 } : { phase: "keywords" },
-        );
+        // Confirm the committed removal before advancing the durable checkpoint.
+        // Repeating this step after a lost acknowledgement is read-only.
+        if (remaining.length)
+          return yield* deletions.save(row, {
+            ...row,
+            last_error: null,
+            next_attempt_at: Date.now() + 60_000,
+          });
+        return yield* advance({ ...row, phase: "keywords" });
       }
       case "keywords":
         yield* deletions.removeKeywords(ids);
-        return yield* advance({ phase: "cache" });
+        return yield* advance({ ...row, phase: "cache" });
       case "cache":
         yield* Effect.forEach(
           items,
@@ -128,9 +130,10 @@ const step = (row: Deletion) =>
           { concurrency: 1, discard: true },
         );
         return yield* advance({
+          ...row,
           phase: "vectors",
           cursor: items.at(-1)!.id,
-          items: "[]",
+          items: [],
           mutation_id: null,
           processed_passages: row.processed_passages + items.length,
         });
@@ -138,7 +141,7 @@ const step = (row: Deletion) =>
         yield* store.remove(pendingKey(row.transcript_id));
         // Includes prepared outbox payloads, which contain cached embedding values.
         yield* deletions.finish(row.transcript_id);
-        return yield* advance({ phase: "complete" });
+        return yield* advance({ ...row, phase: "complete", next_attempt_at: 0, last_error: null });
       case "complete":
         return;
     }
@@ -154,22 +157,25 @@ export const resumeDeletion = (row: Deletion) =>
         Effect.flatMap(() =>
           DeletionWriter.use((deletions) =>
             // CAS prevents a lost checkpoint response from reverting a committed step.
-            deletions
-              .save(row, {
-                ...row,
-                attempts: row.attempts + 1,
-                last_error: error.operation,
-                next_attempt_at:
-                  Date.now() + Math.min(3_600_000, 60_000 * 2 ** Math.min(row.attempts, 6)),
-              })
-              .pipe(
-                Effect.catchTag("ServiceError", (checkpointError) =>
-                  Effect.logError("Deletion checkpoint will be retried", {
-                    transcriptId: row.transcript_id,
-                    ...serviceErrorDetails(checkpointError),
-                  }),
-                ),
-              ),
+            row.phase === "complete"
+              ? Effect.void
+              : deletions
+                  .save(row, {
+                    ...row,
+                    attempts: row.attempts + (error.retryAt === undefined ? 1 : 0),
+                    last_error: error.operation,
+                    next_attempt_at:
+                      error.retryAt ??
+                      Date.now() + Math.min(3_600_000, 60_000 * 2 ** Math.min(row.attempts, 6)),
+                  })
+                  .pipe(
+                    Effect.catchTag("ServiceError", (checkpointError) =>
+                      Effect.logError("Deletion checkpoint will be retried", {
+                        transcriptId: row.transcript_id,
+                        ...serviceErrorDetails(checkpointError),
+                      }),
+                    ),
+                  ),
           ),
         ),
       ),

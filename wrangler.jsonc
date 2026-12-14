@@ -6,7 +6,12 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
-  "routes": [{ "pattern": "query.bronen.dev", "custom_domain": true }],
+  "routes": [
+    {
+      "pattern": "query.bronen.dev",
+      "custom_domain": true,
+    },
+  ],
   "assets": {
     "binding": "ASSETS",
     "run_worker_first": [
@@ -30,72 +35,93 @@
   "secrets": {
     "required": ["API_TOKEN"],
   },
-  "triggers": { "crons": [] },
+  "triggers": {
+    "crons": [],
+  },
   "durable_objects": {
-    "bindings": [{ "name": "TRANSCRIPT_JOBS", "class_name": "TranscriptProcessor" }],
+    "bindings": [
+      {
+        "name": "TRANSCRIPT_JOBS",
+        "class_name": "TranscriptProcessor",
+      },
+      {
+        "name": "ADMISSION",
+        "class_name": "AdmissionController",
+      },
+    ],
   },
   "migrations": [
-    { "tag": "v1-transcript-processor", "new_sqlite_classes": ["TranscriptProcessor"] },
+    {
+      "tag": "v1-transcript-processor",
+      "new_sqlite_classes": ["TranscriptProcessor"],
+    },
+    {
+      "tag": "v2-admission",
+      "new_sqlite_classes": ["AdmissionController"],
+    },
   ],
   "ai": {
     "binding": "AI",
   },
-  "vectorize": [
-    {
-      "binding": "VECTORS",
-      "index_name": "mnemosyne",
-    },
-  ],
   "r2_buckets": [
     {
       "binding": "DOCUMENTS",
       "bucket_name": "mnemosyne",
     },
   ],
-  "d1_databases": [
-    {
-      "binding": "KEYWORDS",
-      "database_name": "mnemosyne-keywords",
-      "migrations_dir": "migrations",
-      "database_id": "f52c3881-a4d3-4ab2-8dc1-2042120d435f",
-    },
-  ],
   "env": {
-    "development": {
+    "postgres": {
       "routes": [],
       "secrets": {
         "required": ["API_TOKEN"],
       },
-      "triggers": { "crons": [] },
       "durable_objects": {
-        "bindings": [{ "name": "TRANSCRIPT_JOBS", "class_name": "TranscriptProcessor" }],
+        "bindings": [
+          {
+            "name": "TRANSCRIPT_JOBS",
+            "class_name": "TranscriptProcessor",
+          },
+          {
+            "name": "ADMISSION",
+            "class_name": "AdmissionController",
+          },
+        ],
       },
       "ai": {
         "binding": "AI",
         "remote": true,
       },
-      "vectorize": [
-        {
-          "binding": "VECTORS",
-          "index_name": "mnemosyne-dev",
-          "remote": true,
-        },
-      ],
       "r2_buckets": [
         {
           "binding": "DOCUMENTS",
-          "bucket_name": "mnemosyne-dev",
-          "remote": true,
+          "bucket_name": "mnemosyne-local",
         },
       ],
-      "d1_databases": [
+      "hyperdrive": [
         {
-          "binding": "KEYWORDS",
-          "database_name": "mnemosyne-keywords-dev",
-          "migrations_dir": "migrations",
-          "remote": true,
+          "binding": "SEARCH_DB",
+          "id": "00000000000000000000000000000000",
+          "localConnectionString": "postgres://mnemosyne:local-development@127.0.0.1:5433/mnemosyne",
         },
       ],
+      "vars": {
+        "DATABASE_CONCURRENCY": "16",
+        "EMBEDDING_CONCURRENCY": "8",
+        "EMBEDDING_REQUESTS_PER_MINUTE": "2400",
+      },
     },
+  },
+  "hyperdrive": [
+    {
+      "binding": "SEARCH_DB",
+      // Replace with the production Hyperdrive ID before deployment.
+      "id": "00000000000000000000000000000000",
+      "localConnectionString": "postgres://mnemosyne:local-development@127.0.0.1:5433/mnemosyne",
+    },
+  ],
+  "vars": {
+    "DATABASE_CONCURRENCY": "16",
+    "EMBEDDING_CONCURRENCY": "8",
+    "EMBEDDING_REQUESTS_PER_MINUTE": "2400",
   },
 }

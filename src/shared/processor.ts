@@ -44,7 +44,7 @@ export const ActionState = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("waiting"),
     progress: Progress,
-    reason: Schema.Literals(["upload", "lease", "next_step", "vector_visibility"]),
+    reason: Schema.Literals(["upload", "lease", "next_step", "vector_visibility", "capacity"]),
     nextAttemptAt: Time,
   }),
   Schema.Struct({

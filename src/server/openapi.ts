@@ -65,9 +65,24 @@ const errors = (extra: Record<number, string> = {}) => ({
       401: "Missing or incorrect bearer token.",
       500: "Unexpected internal error.",
       502: "A required backend service is unavailable.",
-      503: "API_TOKEN is not configured on the server.",
+      503: "Shared capacity is occupied (Retry-After gives seconds), or API_TOKEN is not configured.",
       ...extra,
-    }).map(([status, description]) => [status, json("ErrorResponse", description)]),
+    }).map(([status, description]) => [
+      status,
+      {
+        ...json("ErrorResponse", description),
+        ...(status === "503"
+          ? {
+              headers: {
+                "Retry-After": {
+                  description: "Seconds before retrying when shared capacity is occupied.",
+                  schema: { type: "integer" as const, minimum: 1 },
+                },
+              },
+            }
+          : {}),
+      },
+    ]),
   ),
   405: {
     description: "Method not allowed; empty body.",
@@ -129,7 +144,7 @@ export const apiOperations = {
     tags: ["Indexing"],
     summary: "Register existing transcripts with their processors",
     description:
-      "Bounded cutover/recovery endpoint. Disable and drain the old cron before adopting existing jobs. Send {}, then each returned cursor until complete. Safely schedules existing jobs, including unfinished deletions; failed indexing batches require explicit retry.",
+      "Bounded cutover/recovery endpoint. Stop and drain processors before recovering existing jobs. Send {}, then each returned cursor until complete. Safely schedules existing jobs, including unfinished deletions; failed indexing batches require explicit retry.",
     requestBody: body("KeywordBackfillInput", {}),
     responses: {
       ...errors(jsonErrors),
@@ -198,7 +213,7 @@ export const apiOperations = {
     tags: ["Uploads"],
     summary: "Get upload and indexing progress",
     description:
-      "submitted means vectors were submitted; visibility in Vectorize may lag. indexedPassages is the checkpointed passage count.",
+      "submitted means passage text and vectors have committed in Postgres. indexedPassages is the checkpointed passage count.",
     parameters: [transcriptParameter],
     responses: {
       ...errors({ 404: "Transcript not found." }),

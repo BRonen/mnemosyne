@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
-import { fixture, token } from "./fixture";
+import { fixture } from "./fixture";
 import { ServiceError } from "../src/server/query-engine/model";
 
 const routes = ["/search/transcript", "/search/passages", "/search/answer"];
@@ -210,15 +210,7 @@ describe("query endpoints", () => {
     expect(
       (await f.send(path, { mode: "semantic", query: "database" }, "Bearer wrong")).status,
     ).toBe(401);
-    expect(
-      (
-        await f.run(
-          new Request(`https://example.com${path}`, {
-            headers: { Authorization: `Bearer ${token}` },
-          }),
-        )
-      ).status,
-    ).toBe(405);
+    expect((await f.request(path)).status).toBe(405);
     for (const body of [
       { mode: "semantic", query: "" },
       { mode: "semantic", query: "database", minScore: 1.1 },

@@ -77,6 +77,18 @@ export const fail = (
   error,
   nextAttemptAt: now + Math.min(3_600_000, 1_000 * 2 ** Math.min(state.failures + 1, 12)),
 });
+// Capacity is a scheduling decision, not an execution failure. Preserve the
+// unconsumed intent and prior failure count until the external work can run.
+export const defer = (
+  state: Running,
+  nextAttemptAt: number,
+): typeof Machine.cases.scheduled.Type => ({
+  event: state.event,
+  revision: state.revision,
+  failures: state.failures,
+  status: "scheduled",
+  nextAttemptAt,
+});
 export const alarmTime = (state: Machine): number | null =>
   Machine.match(state, {
     idle: () => null,
@@ -160,7 +172,7 @@ export const observeAction = (previous: Action | null, next: Action, now: number
           : metrics.lastProgressAt,
       expectedWaitUntil:
         next.state.status === "retrying" ||
-        (next.state.status === "waiting" && next.state.reason === "lease")
+        (next.state.status === "waiting" && ["lease", "capacity"].includes(next.state.reason))
           ? next.state.nextAttemptAt
           : metrics.expectedWaitUntil,
       phaseStartedAt:
@@ -205,7 +217,8 @@ export const processorHealth = (
     if ((state.status === "waiting" || state.status === "retrying") && state.nextAttemptAt > now)
       continue;
     const expectedWait =
-      state.status === "retrying" || (state.status === "waiting" && state.reason === "lease")
+      state.status === "retrying" ||
+      (state.status === "waiting" && ["lease", "capacity"].includes(state.reason))
         ? state.nextAttemptAt
         : 0;
     const since = Math.max(

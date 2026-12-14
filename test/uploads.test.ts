@@ -5,21 +5,8 @@ import { fixture, token } from "./fixture";
 import { jobKey } from "../src/server/query-engine/transcripts";
 import { ServiceError } from "../src/server/query-engine/model";
 
-const create = async (f: ReturnType<typeof fixture>, bytes: string | Uint8Array = "abc") => {
-  const sizeBytes = typeof bytes === "string" ? Buffer.byteLength(bytes) : bytes.length;
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const response = await f.send("/uploads", { source: "conversation", sizeBytes, sha256 });
-  expect(response.status).toBe(201);
-  return (await response.json()) as {
-    transcriptId: string;
-    objectKey: string;
-    uploadPath: string;
-    expiresAt: number;
-    method: string;
-    status: string;
-    alreadyUploaded: boolean;
-  };
-};
+const create = (f: ReturnType<typeof fixture>, bytes: string | Uint8Array = "abc") =>
+  f.createUpload(bytes, "conversation");
 
 const request = (
   path: string,
@@ -59,12 +46,7 @@ describe("authenticated transcript uploads", () => {
   it("does not allow a deleted hash to create a new lifecycle", async () => {
     const f = fixture();
     const first = await create(f);
-    const deleted = await f.run(
-      new Request(`https://example.com/uploads/${first.transcriptId}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${token}` },
-      }),
-    );
+    const deleted = await f.request(`/uploads/${first.transcriptId}`, { method: "DELETE" });
     expect(deleted.status).toBe(202);
     expect(
       (await f.send("/uploads", { sha256: first.transcriptId, source: "new name", sizeBytes: 3 }))

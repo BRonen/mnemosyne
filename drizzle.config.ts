@@ -1,6 +1,6 @@
 import { defineConfig } from "drizzle-kit";
 
-// Actor-local SQLite only. D1's separately deployed migrations remain in migrations/.
+// Actor-local SQLite only. Postgres migrations are in postgres/.
 export default defineConfig({
   schema: "./src/server/processor-state/schema.ts",
   out: "./src/server/processor-state/migrations",

@@ -119,10 +119,19 @@ export const createApi = <Bindings extends { API_TOKEN?: string }>(
           HttpError: (error) =>
             Effect.succeed(jsonResponse({ error: error.message }, error.status)),
           ServiceError: (error) =>
-            Effect.logError("Cloudflare operation failed", serviceErrorDetails(error)).pipe(
-              Effect.map(() =>
-                jsonResponse({ error: "Search service temporarily unavailable" }, 502),
-              ),
+            Effect.logError("Backend operation failed", serviceErrorDetails(error)).pipe(
+              Effect.map(() => {
+                const response = jsonResponse(
+                  { error: "Search service temporarily unavailable" },
+                  error.retryAt === undefined ? 502 : 503,
+                );
+                if (error.retryAt !== undefined)
+                  response.headers.set(
+                    "Retry-After",
+                    String(Math.max(1, Math.ceil((error.retryAt - Date.now()) / 1000))),
+                  );
+                return response;
+              }),
             ),
         }),
         Effect.catchCause(() =>

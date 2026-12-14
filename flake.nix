@@ -33,6 +33,9 @@
                   git
                   curl
                   jq
+                  k6
+                  docker-client
+                  postgresql_18
                 ];
 
                 languages.javascript = {
@@ -42,6 +45,17 @@
                 };
 
                 processes.app.exec = "npm run dev -- --ignore-lock";
+                # Lead is not packaged in nixpkgs. The official pinned image
+                # supplies TIN-compatible BM25; Dockerfile adds pgvector.
+                processes.postgres.exec = ''
+                  docker run --rm --name mnemosyne-postgres \
+                    -p 127.0.0.1:5433:5432 \
+                    -e POSTGRES_USER=mnemosyne -e POSTGRES_PASSWORD=local-development \
+                    -e POSTGRES_DB=mnemosyne \
+                    -v mnemosyne-postgres-data:/var/lib/postgresql \
+                    mnemosyne-postgres:local
+                '';
+                env.DATABASE_URL = "postgres://mnemosyne:local-development@127.0.0.1:5433/mnemosyne";
 
                 scripts.app-setup = {
                   description = "Install dependencies and create missing development secrets template";
@@ -49,10 +63,11 @@
                     set -eu
                     cd ${pkgs.lib.escapeShellArg config.devenv.root}
                     npm ci
-                    if [ ! -e .dev.vars.development ]; then
-                      (umask 077; cp -n .dev.vars.example .dev.vars.development)
+                    docker build -t mnemosyne-postgres:local postgres
+                    if [ ! -e .dev.vars.postgres ]; then
+                      (umask 077; cp -n .dev.vars.example .dev.vars.postgres)
                     fi
-                    echo "Set API_TOKEN in .dev.vars.development and configure the remote development bindings; see README.md."
+                    echo "Set API_TOKEN in .dev.vars.postgres, then start devenv up and run npm run db:migrate; see README.md."
                   '';
                 };
 
@@ -72,9 +87,10 @@
                 enterShell = ''
                   echo "Mnemosyne — Node $(node --version), npm $(npm --version)"
                   echo "app-setup: install dependencies and create the development secrets template if missing."
-                  echo "devenv up: start Astro at http://127.0.0.1:8787."
+                  echo "devenv up: start Postgres and Astro at http://127.0.0.1:8787."
                   echo "app-check: formatting, lint, types, unit tests, and build checks."
-                  echo "AI, Vectorize, R2, and D1 use remote development bindings; Durable Object state is local."
+                  echo "Postgres (Lead + pgvector), R2 and Durable Objects are local; Workers AI uses your Cloudflare account."
+                  echo "Start Docker before devenv up. Run npm run db:migrate once Postgres is ready."
                   echo "Cloudflare login, resource creation, and migrations are manual; see README.md."
                 '';
               })

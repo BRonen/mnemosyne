@@ -26,12 +26,7 @@ describe("Hono API compatibility", () => {
     for (const wrongMethod of ["DELETE", "OPTIONS", "HEAD"].filter(
       (candidate) => !method.split(", ").includes(candidate),
     )) {
-      const response = await f.run(
-        new Request(`https://example.com${path}`, {
-          method: wrongMethod,
-          headers: { Authorization: `Bearer ${token}` },
-        }),
-      );
+      const response = await f.request(path, { method: wrongMethod });
       expect(response.status).toBe(405);
       expect(response.headers.get("Allow")).toBe(method);
       expect(await response.text()).toBe("");

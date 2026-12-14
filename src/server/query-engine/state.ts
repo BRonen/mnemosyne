@@ -1,33 +1,63 @@
-import { Context, Effect, Schema, Layer } from "effect";
+import { Context, Effect, Schema } from "effect";
 import { Job, ServiceError, EmbeddingValues, hash } from "./model";
 import { DeletionPhase } from "../../shared/models";
+import { deferredAt } from "./admission";
+
+// The transactional record capabilities used by lifecycle persistence. Keeping
+// this boundary narrow lets alternative storage implementations obey the same
+// contract without pretending to implement alarms, SQL or the entire DO API.
+export interface ActorRecords {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put<T>(key: string, value: T): Promise<void>;
+  put(entries: Record<string, unknown>): Promise<void>;
+  delete(key: string): Promise<boolean>;
+  delete(keys: string[]): Promise<number>;
+  list<T = unknown>(options?: {
+    prefix?: string;
+    startAfter?: string;
+    limit?: number;
+  }): Promise<Map<string, T>>;
+}
+export interface ActorStorage extends ActorRecords {
+  transaction<T>(run: (tx: ActorRecords) => Promise<T>): Promise<T>;
+}
 
 export const MAX_ATTEMPTS = 8;
 export const MAX_PASSAGES_PER_BATCH = 4;
 export const BATCH_LEASE_MS = 5 * 60_000;
+const Counter = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+);
+const NonEmpty = Schema.String.check(Schema.isMinLength(1));
+const Digest = Schema.String.check(
+  Schema.isMinLength(64),
+  Schema.isMaxLength(64),
+  Schema.isPattern(/^[a-f0-9]+$/u),
+);
 export const retryDelay = (attempt: number, random = Math.random()) =>
   Math.floor(Math.min(3_600_000, 60_000 * 2 ** (attempt - 1)) * (0.75 + random * 0.25));
 export const BatchPayload = Schema.Struct({
   checkpoint: Job,
   vectors: Schema.Array(
     Schema.Struct({
-      id: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+      id: Digest,
       values: EmbeddingValues,
     }),
   ).check(Schema.isMaxLength(MAX_PASSAGES_PER_BATCH)),
 });
 export type BatchPayload = typeof BatchPayload.Type;
 const BatchFields = {
-  id: Schema.String,
-  job_id: Schema.String,
-  start_byte: Schema.Number,
+  id: NonEmpty,
+  job_id: NonEmpty,
+  start_byte: Counter,
   payload: Schema.NullOr(Schema.String),
-  attempts: Schema.Number,
-  next_attempt_at: Schema.Number,
-  mutation_id: Schema.NullOr(Schema.String),
+  attempts: Counter,
+  next_attempt_at: Counter,
+  mutation_id: Schema.NullOr(NonEmpty),
   last_error: Schema.NullOr(Schema.String),
-  created_at: Schema.Number,
-  updated_at: Schema.Number,
+  created_at: Counter,
+  updated_at: Counter,
 };
 const ReleasedLease = { lease_token: Schema.Null, lease_until: Schema.Literal(0) };
 // Preserve the stored field names. Completed legacy batches may retain a payload
@@ -38,8 +68,8 @@ export const Batch = Schema.Union([
     ...BatchFields,
     state: Schema.Literal("leased"),
     lease_token: Schema.String.check(Schema.isMinLength(1)),
-    lease_until: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0)),
-    attempts: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1)),
+    lease_until: Counter.check(Schema.isGreaterThan(0)),
+    attempts: Counter.check(Schema.isGreaterThanOrEqualTo(1)),
   }),
   Schema.Struct({ ...BatchFields, ...ReleasedLease, state: Schema.Literal("failed") }),
   Schema.Struct({ ...BatchFields, ...ReleasedLease, state: Schema.Literal("complete") }),
@@ -72,16 +102,24 @@ export const Outbox = Context.Service<{
 }>("conversation-search/Outbox");
 
 const call = <A>(operation: string, run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => ServiceError({ operation, cause }) });
+  Effect.tryPromise({
+    try: run,
+    catch: (cause) =>
+      ServiceError({
+        operation: deferredAt(cause) === undefined ? operation : "Admission.capacity",
+        retryAt: deferredAt(cause),
+        cause,
+      }),
+  });
 export const batchKey = (id: string) => `batch/${id}`;
 export const batchOwnerKey = (id: string) => `batch-owners/${id}.json`;
-export const readLocalBatch = async (storage: Pick<DurableObjectStorage, "get">, id: string) => {
+export const readLocalBatch = async (storage: Pick<ActorRecords, "get">, id: string) => {
   const value = await storage.get(batchKey(id));
   return value === undefined ? null : Schema.decodeUnknownSync(Batch)(value);
 };
-export const readLatestBatch = async (storage: Pick<DurableObjectStorage, "get">) => {
-  const id = await storage.get<string>("latest-batch");
-  return id ? readLocalBatch(storage, id) : null;
+export const readLatestBatch = async (storage: Pick<ActorRecords, "get">) => {
+  const id = await storage.get("latest-batch");
+  return id === undefined ? null : readLocalBatch(storage, Schema.decodeUnknownSync(NonEmpty)(id));
 };
 export const BatchReader = Context.Service<{
   get: (id: string) => Effect.Effect<Batch | null, ServiceError>;
@@ -94,8 +132,8 @@ export const BatchReader = Context.Service<{
 // This service is supplied only inside the owning actor. Manifests and receipts
 // are local durable state; external writes always precede their checkpoint.
 export const localOutbox = (
-  storage: DurableObjectStorage,
-  bucket: R2Bucket,
+  storage: ActorStorage,
+  bucket: { put: (key: string, value: string) => Promise<unknown> },
 ): typeof Outbox.Service => {
   const mutate = (id: string, update: (row: Batch) => Batch) =>
     storage.transaction(async (tx) => {
@@ -125,7 +163,7 @@ export const localOutbox = (
               const previous = await readLocalBatch(tx, id);
               if (previous) return previous;
               const now = Date.now();
-              const batch: Batch = {
+              const batch = Schema.decodeUnknownSync(Batch)({
                 id,
                 job_id: jobId,
                 start_byte: startByte,
@@ -139,7 +177,7 @@ export const localOutbox = (
                 last_error: null,
                 created_at: now,
                 updated_at: now,
-              };
+              });
               await tx.put({ [batchKey(id)]: batch, "latest-batch": id });
               return batch;
             });
@@ -161,14 +199,14 @@ export const localOutbox = (
             )
           )
             return null;
-          const claimed: LeasedBatch = {
+          const claimed = Schema.decodeUnknownSync(Batch.cases.leased)({
             ...row,
             state: "leased",
             attempts: row.attempts + 1,
             lease_token: crypto.randomUUID(),
             lease_until: Date.now() + BATCH_LEASE_MS,
             updated_at: Date.now(),
-          };
+          });
           await tx.put(batchKey(id), claimed);
           return claimed;
         }),
@@ -176,7 +214,10 @@ export const localOutbox = (
     // Keyword writes have already succeeded in preparePassage. Losing this local
     // checkpoint repeats those deterministic writes instead of losing work.
     prepare: (batch, payload) =>
-      owned(batch, (row) => ({ ...row, payload: JSON.stringify(payload) })),
+      owned(batch, (row) => ({
+        ...row,
+        payload: JSON.stringify(Schema.decodeUnknownSync(BatchPayload)(payload)),
+      })),
     receipt: (batch, mutationId) => owned(batch, (row) => ({ ...row, mutation_id: mutationId })),
     complete: (batch) =>
       owned(batch, (row) => ({
@@ -190,9 +231,15 @@ export const localOutbox = (
     fail: (batch, error) =>
       owned(batch, (row) => ({
         ...row,
-        state: !error.retryable || batch.attempts >= MAX_ATTEMPTS ? "failed" : "pending",
+        state:
+          error.retryAt !== undefined
+            ? "pending"
+            : !error.retryable || batch.attempts >= MAX_ATTEMPTS
+              ? "failed"
+              : "pending",
+        attempts: error.retryAt !== undefined ? Math.max(0, row.attempts - 1) : row.attempts,
         last_error: error.operation,
-        next_attempt_at: Date.now() + retryDelay(batch.attempts),
+        next_attempt_at: error.retryAt ?? Date.now() + retryDelay(batch.attempts),
         lease_token: null,
         lease_until: 0,
       })),
@@ -201,16 +248,19 @@ export const localOutbox = (
         storage.transaction(async (tx) => {
           const row = await readLocalBatch(tx, id);
           if (!row || row.state !== "failed" || (await tx.get("deletion"))) return false;
-          await tx.put(batchKey(id), {
-            ...row,
-            state: "pending",
-            attempts: 0,
-            next_attempt_at: 0,
-            last_error: null,
-            lease_token: null,
-            lease_until: 0,
-            updated_at: Date.now(),
-          });
+          await tx.put(
+            batchKey(id),
+            Schema.decodeUnknownSync(Batch)({
+              ...row,
+              state: "pending",
+              attempts: 0,
+              next_attempt_at: 0,
+              last_error: null,
+              lease_token: null,
+              lease_until: 0,
+              updated_at: Date.now(),
+            }),
+          );
           return true;
         }),
       ),
@@ -222,9 +272,12 @@ export const localOutbox = (
 export const compactCompletedBatch = (batch: Batch): Batch =>
   batch.state === "complete" ? { ...batch, payload: null } : batch;
 
-const CompactionCursor = Schema.Union([Schema.String, Schema.Literal(true)]);
+const CompactionCursor = Schema.Union([
+  Schema.String.check(Schema.isPattern(/^batch\/.+$/u)),
+  Schema.Literal(true),
+]);
 export const COMPACTION_KEY = "completed-batch-compaction-v1";
-export const compactCompletedBatches = (storage: DurableObjectStorage) =>
+export const compactCompletedBatches = (storage: ActorStorage) =>
   storage.transaction(async (tx) => {
     const raw = await tx.get(COMPACTION_KEY);
     const cursor = raw === undefined ? undefined : Schema.decodeUnknownSync(CompactionCursor)(raw);
@@ -243,22 +296,60 @@ export const compactCompletedBatches = (storage: DurableObjectStorage) =>
     return { complete, compacted };
   });
 
-export const DeletionItem = Schema.Struct({ id: Schema.String, embeddingKey: Schema.String });
-export const DeletionItems = Schema.Array(DeletionItem).check(Schema.isMaxLength(20));
-export const Deletion = Schema.Struct({
-  transcript_id: Schema.String,
-  phase: DeletionPhase,
-  cursor: Schema.NullOr(Schema.String),
-  items: Schema.String,
-  mutation_id: Schema.NullOr(Schema.String),
-  processed_passages: Schema.Number,
-  revision: Schema.Number,
-  attempts: Schema.Number,
-  next_attempt_at: Schema.Number,
-  last_error: Schema.NullOr(Schema.String),
-  created_at: Schema.Number,
-  updated_at: Schema.Number,
+export const DeletionItem = Schema.Struct({
+  id: NonEmpty,
+  embeddingKey: Schema.String.check(
+    Schema.isMinLength("cache/embeddings/".length + 64 + ".json".length),
+    Schema.isMaxLength("cache/embeddings/".length + 64 + ".json".length),
+    Schema.isPattern(/^cache\/embeddings\/[a-f0-9]{64}\.json$/u),
+  ),
 });
+const uniqueItems = Schema.makeFilter<ReadonlyArray<typeof DeletionItem.Type>>(
+  (items) => new Set(items.map((item) => item.id)).size === items.length,
+  { expected: "a cleanup manifest without duplicate passage IDs" },
+);
+export const DeletionItems = Schema.Array(DeletionItem).check(Schema.isMaxLength(20), uniqueItems);
+const ActiveItems = Schema.NonEmptyArray(DeletionItem).check(Schema.isMaxLength(20), uniqueItems);
+const DeletionFields = {
+  transcript_id: NonEmpty,
+  cursor: Schema.NullOr(NonEmpty),
+  processed_passages: Counter,
+  revision: Counter,
+  attempts: Counter,
+  next_attempt_at: Counter,
+  last_error: Schema.NullOr(Schema.String),
+  created_at: Counter,
+  updated_at: Counter,
+};
+const EmptyPage = { items: Schema.Tuple([]), mutation_id: Schema.Null };
+const ActivePage = { items: ActiveItems, mutation_id: NonEmpty };
+export const Deletion = Schema.Union([
+  Schema.Struct({ ...DeletionFields, ...EmptyPage, phase: Schema.Literal("discovering") }),
+  Schema.Struct({
+    ...DeletionFields,
+    phase: Schema.Literal("vectors"),
+    items: DeletionItems,
+    mutation_id: Schema.Null,
+  }),
+  Schema.Struct({ ...DeletionFields, ...ActivePage, phase: Schema.Literal("confirming") }),
+  Schema.Struct({ ...DeletionFields, ...ActivePage, phase: Schema.Literal("keywords") }),
+  Schema.Struct({ ...DeletionFields, ...ActivePage, phase: Schema.Literal("cache") }),
+  Schema.Struct({ ...DeletionFields, ...EmptyPage, phase: Schema.Literal("finalizing") }),
+  Schema.Struct({
+    ...DeletionFields,
+    ...EmptyPage,
+    phase: Schema.Literal("complete"),
+    next_attempt_at: Schema.Literal(0),
+    last_error: Schema.Null,
+  }),
+]).pipe(Schema.toTaggedUnion("phase"));
+// Preserve the existing on-disk and RPC encoding while the engine uses parsed data.
+export const StoredDeletion = Schema.Struct({
+  ...DeletionFields,
+  phase: DeletionPhase,
+  items: Schema.fromJsonString(DeletionItems),
+  mutation_id: Schema.NullOr(NonEmpty),
+}).pipe(Schema.decodeTo(Deletion));
 export type Deletion = typeof Deletion.Type;
 export type DeletionItem = typeof DeletionItem.Type;
 export const deletionSummary = (row: Deletion) => ({
@@ -275,7 +366,9 @@ export const deletionSummary = (row: Deletion) => ({
 });
 
 export const DeletionReader = Context.Service<{
+  deletedTranscripts: (ids: readonly string[]) => Effect.Effect<readonly string[], ServiceError>;
   get: (id: string) => Effect.Effect<Deletion | null, ServiceError>;
+  embeddingsBlocked: (keys: readonly string[]) => Effect.Effect<readonly string[], ServiceError>;
   embeddingBlocked: (key: string) => Effect.Effect<boolean, ServiceError>;
 }>("conversation-search/DeletionReader");
 
@@ -296,28 +389,86 @@ export const DeletionWriter = Context.Service<{
   finish: (id: string) => Effect.Effect<void, ServiceError>;
 }>("conversation-search/DeletionWriter");
 
-export const initialDeletion = (id: string): Deletion => ({
-  transcript_id: id,
-  phase: "discovering",
-  cursor: null,
-  items: "[]",
-  mutation_id: null,
-  processed_passages: 0,
-  revision: 0,
-  attempts: 0,
-  next_attempt_at: 0,
-  last_error: null,
-  created_at: Date.now(),
-  updated_at: Date.now(),
-});
-export const readLocalDeletion = async (storage: Pick<DurableObjectStorage, "get">) => {
+export const initialDeletion = (id: string): typeof Deletion.cases.discovering.Type =>
+  Schema.decodeUnknownSync(Deletion.cases.discovering)({
+    transcript_id: id,
+    phase: "discovering",
+    cursor: null,
+    items: [],
+    mutation_id: null,
+    processed_passages: 0,
+    revision: 0,
+    attempts: 0,
+    next_attempt_at: 0,
+    last_error: null,
+    created_at: Date.now(),
+    updated_at: Date.now(),
+  });
+export const readLocalDeletion = async (storage: Pick<ActorRecords, "get">) => {
   const raw = await storage.get("deletion");
-  return raw === undefined ? null : Schema.decodeUnknownSync(Deletion)(raw);
+  return raw === undefined ? null : Schema.decodeUnknownSync(StoredDeletion)(raw);
 };
-type Lifecycle = Pick<typeof DeletionWriter.Service, "start" | "save" | "finish"> &
+export type Lifecycle = Pick<typeof DeletionWriter.Service, "start" | "save" | "finish"> &
   Pick<typeof DeletionReader.Service, "get">;
 
-export const localDeletionState = (storage: DurableObjectStorage, db: D1Database): Lifecycle => ({
+const deletionTransitions: Record<Deletion["phase"], readonly Deletion["phase"][]> = {
+  discovering: ["discovering", "vectors"],
+  vectors: ["vectors", "confirming", "finalizing"],
+  confirming: ["confirming", "keywords"],
+  keywords: ["keywords", "cache"],
+  cache: ["cache", "vectors"],
+  finalizing: ["finalizing", "complete"],
+  complete: ["complete"],
+};
+// Parse before commit, then enforce invariants that depend on the previous state.
+const deletionCheckpoint = (current: Deletion, input: Deletion): Deletion => {
+  const next = Schema.decodeUnknownSync(Deletion)(input);
+  const pageFinished = current.phase === "cache" && next.phase === "vectors";
+  const discovering = current.phase === "discovering";
+  const loadingPage =
+    current.phase === "vectors" && next.phase === "vectors" && current.items.length === 0;
+  if (
+    next.transcript_id !== current.transcript_id ||
+    next.created_at !== current.created_at ||
+    next.revision !== current.revision ||
+    next.attempts < current.attempts ||
+    !deletionTransitions[current.phase].includes(next.phase) ||
+    next.processed_passages !==
+      current.processed_passages + (pageFinished ? current.items.length : 0) ||
+    (pageFinished && (next.items.length !== 0 || next.cursor !== current.items.at(-1)!.id)) ||
+    (discovering &&
+      next.phase === "vectors" &&
+      (next.cursor !== null || next.items.length !== 0)) ||
+    (!discovering && !pageFinished && next.cursor !== current.cursor) ||
+    (!discovering &&
+      !pageFinished &&
+      !loadingPage &&
+      (next.items.length !== current.items.length ||
+        next.items.some(
+          (item, index) =>
+            item.id !== current.items[index]?.id ||
+            item.embeddingKey !== current.items[index]?.embeddingKey,
+        ))) ||
+    (current.phase === next.phase && next.mutation_id !== current.mutation_id) ||
+    (current.phase === "confirming" &&
+      next.phase === "keywords" &&
+      next.mutation_id !== current.mutation_id) ||
+    (current.phase === "keywords" &&
+      next.phase === "cache" &&
+      next.mutation_id !== current.mutation_id)
+  )
+    throw new Error("Invalid deletion transition");
+  return Schema.decodeUnknownSync(Deletion)({
+    ...next,
+    revision: current.revision + 1,
+    updated_at: Date.now(),
+  });
+};
+
+export const localDeletionState = (
+  storage: ActorStorage,
+  fence: (id: string) => Promise<void>,
+): Lifecycle => ({
   get: () => call("DO.deletionRead", () => readLocalDeletion(storage)),
   start: (id) =>
     call("DO.deletionStart", async () => {
@@ -325,14 +476,11 @@ export const localDeletionState = (storage: DurableObjectStorage, db: D1Database
         const previous = await readLocalDeletion(tx);
         if (previous) return previous;
         const next = initialDeletion(id);
-        await tx.put("deletion", next);
+        await tx.put("deletion", Schema.encodeSync(StoredDeletion)(next));
         return next;
       });
       // An index fence, not workflow state. Applied asynchronously before cleanup.
-      await db
-        .prepare("INSERT OR IGNORE INTO search_tombstones (transcript_id) VALUES (?)")
-        .bind(id)
-        .run();
+      await fence(id);
       return row;
     }),
   save: (previous, next) =>
@@ -340,15 +488,23 @@ export const localDeletionState = (storage: DurableObjectStorage, db: D1Database
       storage.transaction(async (tx) => {
         const current = await readLocalDeletion(tx);
         if (current?.revision !== previous.revision) throw new Error("Deletion checkpoint changed");
-        await tx.put("deletion", {
-          ...next,
-          revision: previous.revision + 1,
-          updated_at: Date.now(),
-        });
+        if (current.transcript_id !== previous.transcript_id)
+          throw new Error("Deletion identity changed");
+        await tx.put(
+          "deletion",
+          Schema.encodeSync(StoredDeletion)(deletionCheckpoint(current, next)),
+        );
       }),
     ),
-  finish: () =>
+  finish: (id) =>
     call("DO.deletionFinish", async () => {
+      const current = await readLocalDeletion(storage);
+      if (
+        !current ||
+        current.transcript_id !== id ||
+        (current.phase !== "finalizing" && current.phase !== "complete")
+      )
+        throw new Error("Deletion is not ready to finalize");
       // Local deletes are idempotent. Keep the deletion record permanently.
       for (;;) {
         const page = await storage.list({ prefix: "batch/", limit: 128 });
@@ -358,152 +514,3 @@ export const localDeletionState = (storage: DurableObjectStorage, db: D1Database
       await storage.delete("latest-batch");
     }),
 });
-
-export const passageOwnersLayer = (db: Pick<D1Database, "prepare">) =>
-  Layer.succeed(PassageOwners, {
-    register: (id, transcriptId, embeddingKey) =>
-      call("D1.passageOwner", async () => {
-        await db
-          .prepare(
-            "INSERT OR IGNORE INTO passage_owners (id, transcript_id, embedding_key) VALUES (?, ?, ?)",
-          )
-          .bind(id, transcriptId, embeddingKey)
-          .run();
-      }),
-  });
-
-export const deletionReaderLayer = (
-  db: Pick<D1Database, "prepare">,
-  get: typeof DeletionReader.Service.get,
-) =>
-  Layer.succeed(DeletionReader, {
-    get,
-    embeddingBlocked: (key) =>
-      call(
-        "D1.embeddingBlocked",
-        async () =>
-          (await db
-            .prepare(
-              "SELECT 1 FROM passage_owners p JOIN search_tombstones d ON d.transcript_id = p.transcript_id WHERE p.embedding_key = ? LIMIT 1",
-            )
-            .bind(key)
-            .first()) !== null,
-      ),
-  });
-
-export const deletionWriterLayer = (
-  db: Pick<D1Database, "prepare" | "batch">,
-  lifecycle: Lifecycle,
-) =>
-  Layer.succeed(DeletionWriter, {
-    start: lifecycle.start,
-    save: lifecycle.save,
-    page: (id, cursor) =>
-      call("D1.deletionPage", async () => {
-        const result = await db
-          .prepare(
-            "SELECT id, embedding_key AS embeddingKey FROM passage_owners WHERE transcript_id = ? AND id > ? ORDER BY id LIMIT 20",
-          )
-          .bind(id, cursor ?? "")
-          .all();
-        return Schema.decodeUnknownSync(DeletionItems)(result.results);
-      }),
-    removeKeywords: (ids) =>
-      call("D1.deletionKeywords", async () => {
-        if (ids.length)
-          await db.batch(
-            ids.map((id) => db.prepare("DELETE FROM keyword_passages WHERE id = ?").bind(id)),
-          );
-      }),
-    finish: (id) =>
-      lifecycle.finish(id).pipe(
-        Effect.flatMap(() =>
-          call("D1.deletionFinish", async () => {
-            await db.batch([
-              db.prepare("DELETE FROM search_cache"),
-              db.prepare("UPDATE search_generation SET version = version + 1 WHERE id = 1"),
-            ]);
-          }),
-        ),
-      ),
-  });
-
-// Read-only fallback during cutover. Migration 0005 removes these tables only
-// after every row has been durably adopted by its actor.
-const exists = async (db: D1Database, table: string) =>
-  (await db
-    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-    .bind(table)
-    .first()) !== null;
-export const legacyBatch = async (db: D1Database, id: string) => {
-  if (!(await exists(db, "indexing_batches"))) return null;
-  const row = await db.prepare("SELECT * FROM indexing_batches WHERE id = ?").bind(id).first();
-  return row === null ? null : Schema.decodeUnknownSync(Batch)(row);
-};
-export const legacyLatestBatch = async (db: D1Database, id: string) => {
-  if (!(await exists(db, "indexing_batches"))) return null;
-  const row = await db
-    .prepare("SELECT * FROM indexing_batches WHERE job_id = ? ORDER BY start_byte DESC LIMIT 1")
-    .bind(id)
-    .first();
-  return row === null ? null : Schema.decodeUnknownSync(Batch)(row);
-};
-export const legacyDeletion = async (db: D1Database, id: string) => {
-  if (!(await exists(db, "transcript_deletions"))) return null;
-  const row = await db
-    .prepare("SELECT * FROM transcript_deletions WHERE transcript_id = ?")
-    .bind(id)
-    .first();
-  return row === null ? null : Schema.decodeUnknownSync(Deletion)(row);
-};
-export const importLegacyStep = async (
-  storage: DurableObjectStorage,
-  db: D1Database,
-  bucket: R2Bucket,
-  id: string,
-) => {
-  if (await storage.get("imported")) return true;
-  // Hash identities were introduced with actor-owned state; they have no D1 history.
-  if (id.length === 64) {
-    await storage.put("imported", true);
-    return true;
-  }
-  const rows = (await exists(db, "indexing_batches"))
-    ? Schema.decodeUnknownSync(Schema.Array(Batch))(
-        (
-          await db
-            .prepare(
-              "SELECT * FROM indexing_batches WHERE job_id = ? AND do_migrated = 0 ORDER BY start_byte LIMIT 20",
-            )
-            .bind(id)
-            .all()
-        ).results,
-      )
-    : [];
-  for (const batch of rows) {
-    await bucket.put(batchOwnerKey(batch.id), JSON.stringify({ transcriptId: id }));
-    await storage.transaction(async (tx) => {
-      if (!(await tx.get(batchKey(batch.id))))
-        await tx.put(batchKey(batch.id), compactCompletedBatch(batch));
-      const latest = await readLatestBatch(tx);
-      if (!latest || latest.start_byte < batch.start_byte) await tx.put("latest-batch", batch.id);
-    });
-    await db
-      .prepare("UPDATE indexing_batches SET do_migrated = 1 WHERE id = ?")
-      .bind(batch.id)
-      .run();
-  }
-  const deletion = await legacyDeletion(db, id);
-  if (deletion) {
-    await storage.transaction(async (tx) => {
-      if (!(await readLocalDeletion(tx))) await tx.put("deletion", deletion);
-    });
-    await db
-      .prepare("UPDATE transcript_deletions SET do_migrated = 1 WHERE transcript_id = ?")
-      .bind(id)
-      .run();
-  }
-  if (rows.length === 20) return false;
-  await storage.put("imported", true);
-  return true;
-};

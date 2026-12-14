@@ -1,4 +1,5 @@
 import type { WatchEvent } from "../src/shared/processor";
+import { UploadCreatedResponse } from "../src/shared/api-schemas";
 import { createHash } from "node:crypto";
 import {
   Outbox,
@@ -104,7 +105,7 @@ export const fixture = () => {
       keywords.set(id, text);
     }),
   );
-  // Ranking correctness is exercised against actual SQLite/D1 in integration tests.
+  // Ranking correctness is exercised against actual PostgreSQL/TIN in integration tests.
   const keywordQuery = vi.fn<typeof KeywordIndex.Service.query>((text, limit) =>
     Effect.sync(() => {
       const terms =
@@ -273,9 +274,15 @@ export const fixture = () => {
       }),
     fail: (batch, error) =>
       update(batch, {
-        state: !error.retryable || batch.attempts >= MAX_ATTEMPTS ? "failed" : "pending",
+        state:
+          error.retryAt !== undefined
+            ? "pending"
+            : !error.retryable || batch.attempts >= MAX_ATTEMPTS
+              ? "failed"
+              : "pending",
+        attempts: error.retryAt !== undefined ? Math.max(0, batch.attempts - 1) : batch.attempts,
         last_error: error.operation,
-        next_attempt_at: Date.now() + retryDelay(batch.attempts),
+        next_attempt_at: error.retryAt ?? Date.now() + retryDelay(batch.attempts),
         lease_token: null,
         lease_until: 0,
       }),
@@ -300,30 +307,17 @@ export const fixture = () => {
   const deletionService: typeof DeletionReader.Service &
     typeof DeletionWriter.Service &
     typeof PassageOwners.Service = {
+    deletedTranscripts: (ids) => Effect.sync(() => ids.filter((id) => deletions.has(id))),
     get: (id) => Effect.sync(() => deletions.get(id) ?? null),
     start: (id) =>
       Effect.sync(() => {
-        if (!deletions.has(id))
-          deletions.set(id, {
-            transcript_id: id,
-            phase: "discovering",
-            cursor: null,
-            items: "[]",
-            mutation_id: null,
-            processed_passages: 0,
-            revision: 0,
-            attempts: 0,
-            next_attempt_at: 0,
-            last_error: null,
-            created_at: Date.now(),
-            updated_at: Date.now(),
-          });
+        if (!deletions.has(id)) deletions.set(id, initialDeletion(id));
         return deletions.get(id)!;
       }),
     save: (previous, next) =>
       Effect.suspend(() => {
         if (deletions.get(previous.transcript_id)?.revision !== previous.revision)
-          return Effect.fail(ServiceError({ operation: "D1.deletionSave" }));
+          return Effect.fail(ServiceError({ operation: "DO.deletionSave" }));
         deletions.set(previous.transcript_id, {
           ...next,
           revision: previous.revision + 1,
@@ -342,6 +336,14 @@ export const fixture = () => {
           .sort(([a], [b]) => a.localeCompare(b))
           .slice(0, 20)
           .map(([id, owner]) => ({ id, embeddingKey: owner.embeddingKey })),
+      ),
+    embeddingsBlocked: (keys) =>
+      Effect.succeed(
+        keys.filter((key) =>
+          [...owners.values()].some(
+            (owner) => owner.embeddingKey === key && deletions.has(owner.transcriptId),
+          ),
+        ),
       ),
     embeddingBlocked: (key) =>
       Effect.sync(() =>
@@ -403,9 +405,30 @@ export const fixture = () => {
     }),
     Layer.succeed(AnswerGenerator, { generate }),
     Layer.succeed(Originals, { open: openOriginal }),
-    Layer.succeed(Embeddings, { embed }),
+    Layer.succeed(Embeddings, { embed, embedMany: (texts) => Effect.forEach(texts, embed) }),
     Layer.succeed(KeywordIndex, { upsert: keywordUpsert, query: keywordQuery }),
-    Layer.succeed(Documents, { put, get }),
+    Layer.succeed(Documents, {
+      put,
+      get,
+      getMany: (ids) =>
+        Effect.forEach(ids, get).pipe(Effect.map((rows) => rows.filter((row) => row !== null))),
+      stageMany: (passages) =>
+        Effect.forEach(
+          passages,
+          ({ document, embeddingKey }) =>
+            Effect.gen(function* () {
+              if (document.reference)
+                yield* deletionService.register(
+                  document.id,
+                  document.reference.transcriptId,
+                  embeddingKey,
+                );
+              yield* put(document);
+              yield* keywordUpsert(document.id, document.text);
+            }),
+          { discard: true },
+        ),
+    }),
     Layer.succeed(Vectors, { upsert, query, remove: removeVectors, existing: existingVectors }),
     Layer.succeed(ObjectStore, store),
     Layer.succeed(TranscriptWriter, { put: writeTranscript }),
@@ -413,16 +436,26 @@ export const fixture = () => {
   const api = createApi<{ API_TOKEN?: string }>((program, _env, signal) =>
     Effect.runPromise(program.pipe(Effect.provide(layer)), { signal }),
   );
+  const execute = <A, E, R = never>(
+    program: Effect.Effect<A, E, Layer.Success<typeof layer>>,
+    overrides?: Layer.Layer<R>,
+  ) =>
+    Effect.runPromise(
+      program.pipe(Effect.provide(overrides ? Layer.merge(layer, overrides) : layer)),
+    );
   const run = (request: Request, secret: string | undefined = token) =>
     api.fetch(request, { API_TOKEN: secret });
+  const request = (path: string, init: RequestInit = {}) => {
+    const headers = new Headers({ Authorization: `Bearer ${token}` });
+    new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+    return run(new Request(`https://example.com${path}`, { ...init, headers }));
+  };
   const send = (path: string, body: unknown, auth = `Bearer ${token}`) =>
-    run(
-      new Request(`https://example.com${path}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: auth },
-        body: JSON.stringify(body),
-      }),
-    );
+    request(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: auth },
+      body: JSON.stringify(body),
+    });
   const running = new Set<string>();
   const poll = async () => {
     await Promise.all(
@@ -441,20 +474,18 @@ export const fixture = () => {
       }),
     );
   };
-  const upload = async (text: string, source = "conversation-1") => {
-    const bytes = new TextEncoder().encode(text);
+  const createUpload = async (bytes: string | Uint8Array, source = "conversation-1") => {
     const response = await send("/uploads", {
       source,
-      sizeBytes: bytes.length,
+      sizeBytes: typeof bytes === "string" ? Buffer.byteLength(bytes) : bytes.length,
       sha256: createHash("sha256").update(bytes).digest("hex"),
     });
     expect(response.status).toBe(201);
-    const body = (await response.json()) as {
-      transcriptId: string;
-      objectKey: string;
-      uploadPath: string;
-      alreadyUploaded: boolean;
-    };
+    return Schema.decodeUnknownSync(UploadCreatedResponse)(await response.json());
+  };
+  const upload = async (text: string, source = "conversation-1") => {
+    const bytes = new TextEncoder().encode(text);
+    const body = await createUpload(bytes, source);
     if (body.alreadyUploaded)
       return {
         id: body.transcriptId,
@@ -462,22 +493,22 @@ export const fixture = () => {
         bytes,
         etag: objects.get(body.objectKey)!.etag,
       };
-    const uploaded = await run(
-      new Request(`https://example.com${body.uploadPath}`, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "text/plain; charset=utf-8",
-          "Content-Length": String(bytes.length),
-        },
-        body: bytes,
-      }),
-    );
+    const uploaded = await request(body.uploadPath, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Length": String(bytes.length),
+      },
+      body: bytes,
+    });
     expect(uploaded.status).toBe(201);
     const { etag } = (await uploaded.json()) as { etag: string };
     return { id: body.transcriptId, key: body.objectKey, bytes, etag };
   };
   return {
+    execute,
+    request,
+    createUpload,
     watch,
     watches,
     deletions,

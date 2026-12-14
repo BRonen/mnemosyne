@@ -71,10 +71,12 @@ export const isInvalidTranscript = (error: unknown): error is InvalidTranscript 
 export const ServiceError = ({
   operation,
   retryable = true,
+  retryAt,
   cause,
 }: {
   readonly operation: string;
   readonly retryable?: boolean;
+  readonly retryAt?: number;
   readonly cause?: unknown;
 }) =>
   Object.assign(new Error(operation, { cause }), {
@@ -82,6 +84,7 @@ export const ServiceError = ({
     _tag: "ServiceError" as const,
     operation,
     retryable,
+    retryAt,
   });
 export type ServiceError = ReturnType<typeof ServiceError>;
 
@@ -106,7 +109,7 @@ export const serviceErrorDetails = (error: ServiceError) => {
       providerCode ??= code;
     if (
       typeof code === "string" &&
-      /^(?:[0-9]{3,8}|(?:SQLITE|D1|R2|AI|VECTORIZE|ERR)_[A-Z_]{1,48})$/.test(code)
+      /^(?:[0-9]{3,8}|[0-9A-Z]{5}|(?:SQLITE|R2|AI|ERR)_[A-Z_]{1,48})$/.test(code)
     )
       providerCode ??= code;
     if ("name" in current && current.name === "SchemaError") reason ??= "invalid_response";

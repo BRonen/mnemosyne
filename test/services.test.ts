@@ -1,3 +1,4 @@
+import { expectFailure } from "./simulation";
 import {
   ServiceError,
   serviceErrorDetails,
@@ -17,39 +18,35 @@ import type {
 } from "../src/server/query-engine/coordination";
 import { Effect, type Layer } from "effect";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
-import { cloudflareLayer, Embeddings, Vectors } from "../src/server/query-engine/services";
-import { embedding } from "./fixture";
+import { embeddingLayer, Embeddings } from "../src/server/query-engine/services";
 
 const fixture = () => {
-  const env = {
-    AI: { run: vi.fn<Parameters<typeof cloudflareLayer>[0]["AI"]["run"]>() },
-    DOCUMENTS: {
-      get: vi.fn<Env["DOCUMENTS"]["get"]>(),
-      put: vi.fn<Env["DOCUMENTS"]["put"]>(),
-    },
-    VECTORS: {
-      deleteByIds: vi.fn<Env["VECTORS"]["deleteByIds"]>(),
-      getByIds: vi.fn<Env["VECTORS"]["getByIds"]>(),
-      upsert: vi.fn<Env["VECTORS"]["upsert"]>(),
-      query: vi.fn<Env["VECTORS"]["query"]>(),
-    },
+  const run = vi.fn<Parameters<typeof embeddingLayer>[0]["AI"]["run"]>();
+  const layer = embeddingLayer({ AI: { run } });
+  return {
+    run,
+    embed: (text = "database") =>
+      Embeddings.use((embeddings) => embeddings.embed(text)).pipe(Effect.provide(layer)),
+    embedMany: (texts: readonly string[]) =>
+      Embeddings.use((embeddings) => embeddings.embedMany(texts)).pipe(Effect.provide(layer)),
   };
-  return { env, layer: cloudflareLayer(env) };
 };
 
 describe("Cloudflare adapters", () => {
   it("uses the fixed model and pooling and extracts the embedding", async () => {
     const f = fixture();
     const values = Array(DIMENSIONS).fill(0.1);
-    f.env.AI.run.mockResolvedValue({ data: [values] });
-    const result = await Effect.runPromise(
-      Embeddings.use((embeddings) => embeddings.embed("database")).pipe(Effect.provide(f.layer)),
-    );
+    f.run.mockResolvedValue({ data: [values] });
+    const result = await Effect.runPromise(f.embed());
     expect(result).toEqual(values);
-    expect(f.env.AI.run).toHaveBeenCalledWith(EMBEDDING_MODEL, {
-      text: ["database"],
-      pooling: EMBEDDING_POOLING,
-    });
+    expect(f.run).toHaveBeenCalledWith(
+      EMBEDDING_MODEL,
+      {
+        text: ["database"],
+        pooling: EMBEDDING_POOLING,
+      },
+      { signal: undefined },
+    );
   });
 
   it.each([
@@ -62,46 +59,26 @@ describe("Cloudflare adapters", () => {
     { data: [[1, 2]] },
     { data: [Array(DIMENSIONS).fill(NaN)] },
     { data: [Array(DIMENSIONS).fill(0)] },
-  ])("rejects malformed embeddings before they can reach Vectorize", async (response) => {
+  ])("rejects malformed embeddings before storage", async (response) => {
     const f = fixture();
-    f.env.AI.run.mockResolvedValue(response);
-    const operation = await Effect.runPromise(
-      Embeddings.use((embeddings) => embeddings.embed("database")).pipe(
-        Effect.provide(f.layer),
-        Effect.catchTag("ServiceError", (error) => Effect.succeed(error.operation)),
-      ),
-    );
-    expect(operation).toBe("AI.invalidEmbedding");
+    f.run.mockResolvedValue(response);
+    await expectFailure(f.embed(), { operation: "AI.invalidEmbedding" });
   });
-
-  it("reads the v2 mutation ID even though Wrangler generates legacy binding types", async () => {
+  it("sends multiple texts in one inference and preserves response order", async () => {
     const f = fixture();
-    // The extra legacy fields only satisfy the generated type. The adapter uses
-    // the actual v2 mutationId field and validates it at runtime.
-    const response = {
-      count: 1,
-      ids: ["id"],
-      mutationId: "mutation-id",
-    };
-    f.env.VECTORS.upsert.mockResolvedValue(response);
-    const result = await Effect.runPromise(
-      Vectors.use((vectors) => vectors.upsert([{ id: "id", values: embedding(1) }])).pipe(
-        Effect.provide(f.layer),
-      ),
-    );
-    expect(result).toBe("mutation-id");
+    const a = Array(DIMENSIONS).fill(1),
+      b = Array(DIMENSIONS).fill(2);
+    f.run.mockResolvedValue({ data: [a, b] });
+    const result = await Effect.runPromise(f.embedMany(["one", "two"]));
+    expect(result).toEqual([a, b]);
+    expect(f.run).toHaveBeenCalledTimes(1);
+    expect(f.run.mock.calls[0]![1]).toMatchObject({ text: ["one", "two"] });
   });
-
-  it("rejects a legacy index response instead of reporting false acceptance", async () => {
+  it("rejects missing vectors in a batch before storing any result", async () => {
     const f = fixture();
-    f.env.VECTORS.upsert.mockResolvedValue({ count: 1, ids: ["id"] });
-    const result = await Effect.runPromise(
-      Vectors.use((vectors) => vectors.upsert([{ id: "id", values: embedding(1) }])).pipe(
-        Effect.provide(f.layer),
-        Effect.catchTag("ServiceError", (error) => Effect.succeed(error.operation)),
-      ),
-    );
-    expect(result).toBe("Vectorize.invalidMutation");
+    f.run.mockResolvedValue({ data: [Array(DIMENSIONS).fill(1)] });
+    const result = await Effect.runPromise(f.embedMany(["one", "two"]).pipe(Effect.flip));
+    expect(result.operation).toBe("AI.invalidEmbedding");
   });
 });
 
@@ -133,13 +110,8 @@ describe("service capabilities and diagnostics", () => {
     async (status, retryable) => {
       const f = fixture();
       const cause = Object.assign(new Error("private provider response"), { status, code: 10001 });
-      f.env.AI.run.mockRejectedValue(cause);
-      const error = await Effect.runPromise(
-        Embeddings.use((embeddings) => embeddings.embed("database")).pipe(
-          Effect.provide(f.layer),
-          Effect.flip,
-        ),
-      );
+      f.run.mockRejectedValue(cause);
+      const error = await Effect.runPromise(f.embed().pipe(Effect.flip));
       expect(error.cause).toBe(cause);
       expect(error.retryable).toBe(retryable);
       expect(serviceErrorDetails(error)).toMatchObject({
@@ -159,10 +131,10 @@ describe("service capabilities and diagnostics", () => {
     const cause = Object.assign(new Error("request body: private text", { cause: inner }), {
       status: 500,
     });
-    const error = ServiceError({ operation: "D1.passageOwner", cause });
+    const error = ServiceError({ operation: "Postgres.passageOwner", cause });
     expect(error.cause).toBe(cause);
     expect(serviceErrorDetails(error)).toEqual({
-      operation: "D1.passageOwner",
+      operation: "Postgres.passageOwner",
       retryable: true,
       providerStatus: 500,
       providerCode: "SQLITE_ERROR",
@@ -188,5 +160,19 @@ describe("service capabilities and diagnostics", () => {
       providerCode: undefined,
       reason: undefined,
     });
+  });
+
+  it("retains PostgreSQL SQLSTATE without exposing query details", () => {
+    const details = serviceErrorDetails(
+      ServiceError({
+        operation: "Postgres.queryKeyword",
+        cause: Object.assign(new Error('relation "private_table" does not exist'), {
+          code: "42P01",
+          query: "SELECT private_text FROM private_table",
+        }),
+      }),
+    );
+    expect(details.providerCode).toBe("42P01");
+    expect(JSON.stringify(details)).not.toContain("private");
   });
 });

@@ -26,6 +26,12 @@ export SEARCH_TOKEN="your-api-token"
 All application endpoints require the bearer token. Replace the example question
 below with one relevant to your uploaded transcripts.
 
+If shared database or embedding capacity is occupied, a request may return HTTP
+503 with `Retry-After` (seconds). Wait that long before retrying. Background indexing
+and deletion wait automatically, retaining their checkpoints without spending the
+failure retry budget; their action status is `waiting` with reason `capacity`.
+Newly indexed content may take up to 15 seconds to appear in a cached search.
+
 ## 1. Upload a Transcript
 
 Uploading requires two requests: create an upload, then send the file to the
@@ -80,8 +86,7 @@ curl --fail-with-body -sS \
 ```
 
 Possible states are `waiting`, `processing`, `submitted`, and `failed`.
-`submitted` means all vectors were accepted by Vectorize; semantic search visibility
-can take additional time. Confirm availability by searching for the uploaded content.
+`submitted` means passage text and vectors committed together in Postgres. Confirm availability by searching for the uploaded content.
 
 The same response includes the Durable Object’s scheduler and per-action status.
 For example, while generating embeddings:
@@ -357,17 +362,16 @@ The response includes `phase`, `processedPassages`, `attempts` (failure count),
 not need to restart cleanup. Phases are `discovering`, `vectors`, `confirming`,
 `keywords`, `cache`, `finalizing`, and `complete`. Phases repeat for each cleanup page.
 
-This removes Vectorize embeddings, keyword/FTS passages, derived passage JSON, saved
+This removes Postgres passage documents and their vector/BM25 entries, legacy passage JSON, saved
 indexing payloads, and cached values. The original R2 `.txt` and upload metadata remain.
 Small deletion/ownership and cache markers remain to prevent retries and delayed writes
 from restoring the removed data. Search excludes the transcript once deletion is
 accepted, even while physical cleanup is in progress. Already-running searches may
 have read the transcript earlier. This operation does not erase the archived original.
 
-## Resume existing jobs after switching from cron
+## Resume existing jobs
 
-Follow the README’s guarded migration sequence (0004, adoption, then 0005).
-After stopping and draining the old processors, register
+After completing the README’s Postgres cutover and draining old processors, register
 existing job metadata with the new processors. This does not re-upload originals.
 
 ```bash
@@ -379,9 +383,8 @@ curl --fail-with-body -sS "$BASE_URL/indexing/resume" \
 
 Each page schedules at most 20 transcripts and returns `scheduled`, `cursor`, and
 `complete`. If incomplete, repeat with `--data '{"cursor":"RETURNED_CURSOR"}'`.
-Repeating a page is safe. `complete` means all watches were accepted; actors import
-legacy state asynchronously. Migration 0005 refuses to drop the old D1 tables until
-all rows are adopted. Failed indexing batches still need an explicit batch retry.
+Repeating a page is safe. `complete` means all watches were accepted. Lifecycle
+state must already be in the Durable Objects. Failed batches need an explicit retry.
 
 ## Inspect processing health
 

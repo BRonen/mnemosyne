@@ -4,19 +4,26 @@ import {
   EMBEDDING_MODEL,
   EMBEDDING_POOLING,
   ServiceError,
-  EmbeddingResponse,
   EmbeddingValues,
   HttpError,
   type TranscriptReference,
   hash,
 } from "./model";
+import { deferredAt, type Gate } from "./admission";
 import { DeletionReader } from "./state";
 
 export const Embeddings = Context.Service<{
+  readonly embedMany: (
+    texts: readonly string[],
+  ) => Effect.Effect<readonly EmbeddingValues[], ServiceError>;
   readonly embed: (text: string) => Effect.Effect<EmbeddingValues, ServiceError>;
 }>("conversation-search/Embeddings");
 
 export const Documents = Context.Service<{
+  readonly stageMany: (
+    passages: ReadonlyArray<{ document: Document; embeddingKey: string }>,
+  ) => Effect.Effect<void, ServiceError>;
+  readonly getMany: (ids: readonly string[]) => Effect.Effect<readonly Document[], ServiceError>;
   readonly put: (document: Document) => Effect.Effect<void, ServiceError>;
   readonly get: (id: string) => Effect.Effect<Document | null, ServiceError>;
 }>("conversation-search/Documents");
@@ -40,7 +47,8 @@ const cloudflareCall = <A>(operation: string, run: () => Promise<A>) =>
       const status =
         error && typeof error === "object" && "status" in error ? error.status : undefined;
       return ServiceError({
-        operation,
+        operation: deferredAt(error) !== undefined ? "Admission.capacity" : operation,
+        retryAt: deferredAt(error),
         cause: error,
         retryable: !(
           typeof status === "number" &&
@@ -52,115 +60,51 @@ const cloudflareCall = <A>(operation: string, run: () => Promise<A>) =>
     },
   });
 
-const key = (id: string) => `chunks/${id}.json`;
-
 type BindingOperations = {
   AI: {
     run: (
       model: typeof EMBEDDING_MODEL,
       input: AiModels[typeof EMBEDDING_MODEL]["inputs"],
+      options?: { signal?: AbortSignal },
     ) => Promise<unknown>;
   };
-  DOCUMENTS: Pick<Env["DOCUMENTS"], "put" | "get">;
-  VECTORS: Pick<Env["VECTORS"], "upsert" | "query" | "deleteByIds" | "getByIds">;
 };
 
-export const cloudflareLayer = (env: BindingOperations) =>
-  Layer.mergeAll(
-    Layer.succeed(Embeddings, {
-      embed: (text) =>
-        cloudflareCall("AI.embed", () =>
-          env.AI.run(EMBEDDING_MODEL, { text: [text], pooling: EMBEDDING_POOLING }),
-        ).pipe(
-          Effect.flatMap(Schema.decodeUnknownEffect(EmbeddingResponse)),
+export const embeddingLayer = (env: Pick<BindingOperations, "AI">, gate?: Gate) => {
+  const embedMany = (texts: readonly string[]) =>
+    texts.length === 0
+      ? Effect.succeed([])
+      : cloudflareCall("AI.embed", () => {
+          const run = (signal?: AbortSignal) =>
+            env.AI.run(
+              EMBEDDING_MODEL,
+              { text: [...texts], pooling: EMBEDDING_POOLING },
+              { signal },
+            );
+          return gate ? gate("embedding", run) : run();
+        }).pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(
+              Schema.Struct({
+                data: Schema.Array(EmbeddingValues).check(
+                  Schema.isMinLength(texts.length),
+                  Schema.isMaxLength(texts.length),
+                ),
+              }),
+            ),
+          ),
           Effect.mapError((error) =>
             error._tag === "SchemaError"
               ? ServiceError({ operation: "AI.invalidEmbedding", retryable: false, cause: error })
               : error,
           ),
-          Effect.map(({ data: [values] }) => values),
-        ),
-    }),
-    Layer.succeed(Documents, {
-      put: (document) =>
-        cloudflareCall("R2.put", async () => {
-          await env.DOCUMENTS.put(key(document.id), JSON.stringify(document), {
-            httpMetadata: { contentType: "application/json" },
-          });
-        }),
-      get: (id) =>
-        cloudflareCall("R2.get", () => env.DOCUMENTS.get(key(id))).pipe(
-          Effect.flatMap((object) =>
-            !object
-              ? Effect.succeed(null)
-              : cloudflareCall("R2.read", () => object.json<unknown>()).pipe(
-                  Effect.flatMap((json) =>
-                    Schema.decodeUnknownEffect(Document)(json).pipe(
-                      Effect.mapError((cause) =>
-                        ServiceError({ operation: "R2.invalidDocument", cause }),
-                      ),
-                    ),
-                  ),
-                  Effect.flatMap((document) =>
-                    document.id === id
-                      ? Effect.succeed(document)
-                      : Effect.fail(ServiceError({ operation: "R2.invalidDocument" })),
-                  ),
-                ),
-          ),
-        ),
-    }),
-    Layer.succeed(Vectors, {
-      remove: (ids) =>
-        cloudflareCall("Vectorize.delete", () => env.VECTORS.deleteByIds([...ids])).pipe(
-          Effect.flatMap((result) =>
-            Schema.decodeUnknownEffect(Schema.Struct({ mutationId: Schema.String }))(result),
-          ),
-          Effect.mapError((error) =>
-            error._tag === "SchemaError"
-              ? ServiceError({ operation: "Vectorize.invalidMutation", cause: error })
-              : error,
-          ),
-          Effect.map((result) => result.mutationId),
-        ),
-      existing: (ids) =>
-        cloudflareCall("Vectorize.getByIds", () => env.VECTORS.getByIds([...ids])).pipe(
-          Effect.flatMap(
-            Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ id: Schema.String }))),
-          ),
-          Effect.mapError((error) =>
-            error._tag === "SchemaError"
-              ? ServiceError({ operation: "Vectorize.invalidIds", cause: error })
-              : error,
-          ),
-          Effect.map((vectors) => vectors.map((vector) => vector.id)),
-        ),
-      upsert: (vectors) =>
-        cloudflareCall("Vectorize.upsert", () =>
-          env.VECTORS.upsert(vectors.map(({ id, values }) => ({ id, values: [...values] }))),
-        ).pipe(
-          // Wrangler currently generates the legacy VectorizeIndex binding type.
-          // Validate the actual v2 response instead of casting away that mismatch.
-          Effect.flatMap((result) =>
-            Schema.decodeUnknownEffect(Schema.Struct({ mutationId: Schema.String }))(result).pipe(
-              Effect.mapError((cause) =>
-                ServiceError({ operation: "Vectorize.invalidMutation", cause }),
-              ),
-            ),
-          ),
-          Effect.map((mutation) => mutation.mutationId),
-        ),
-      query: (values, topK) =>
-        cloudflareCall("Vectorize.query", async () => {
-          const result = await env.VECTORS.query([...values], {
-            topK,
-            returnValues: false,
-            returnMetadata: "none",
-          });
-          return result.matches;
-        }),
-    }),
-  );
+          Effect.map(({ data }) => data),
+        );
+  return Layer.succeed(Embeddings, {
+    embedMany,
+    embed: (text) => embedMany([text]).pipe(Effect.map((values) => values[0]!)),
+  });
+};
 
 export type StoredObject = { bytes: Uint8Array; etag: string; size: number };
 export const ObjectStore = Context.Service<{
@@ -286,8 +230,8 @@ export const KeywordIndex = Context.Service<{
   ) => Effect.Effect<ReadonlyArray<KeywordMatch>, ServiceError>;
 }>("conversation-search/KeywordIndex");
 
-// Plain language, not FTS query syntax. Quote literal tokens so punctuation,
-// quotes and operators cannot change the MATCH expression or cause syntax errors.
+// Plain language, not TIN query syntax. Quote literal tokens so punctuation,
+// quotes and operators cannot change the search expression or cause syntax errors.
 export const keywordExpression = (query: string) =>
   [
     ...new Set(
@@ -300,43 +244,6 @@ export const keywordExpression = (query: string) =>
     .slice(0, 64)
     .map((term) => `"${term}"`)
     .join(" OR ");
-
-export const UPSERT_KEYWORD = `INSERT INTO keyword_passages (id, text) VALUES (?, ?)
-ON CONFLICT(id) DO UPDATE SET text = excluded.text WHERE keyword_passages.text <> excluded.text`;
-export const QUERY_KEYWORD = `SELECT p.id, bm25(keyword_passages_fts) AS score
-FROM keyword_passages_fts JOIN keyword_passages AS p ON p.rowid = keyword_passages_fts.rowid
-WHERE keyword_passages_fts MATCH ? ORDER BY score ASC, p.id ASC LIMIT ?`;
-
-const Matches = Schema.Array(Schema.Struct({ id: Schema.String, score: Schema.Number }));
-export const keywordLayer = (db: Pick<D1Database, "prepare">) =>
-  Layer.succeed(KeywordIndex, {
-    upsert: (id, text) =>
-      Effect.tryPromise({
-        try: async () => {
-          // The unique ID and FTS triggers make a single SQL statement an atomic,
-          // idempotent update of both content and its keyword index.
-          await db.prepare(UPSERT_KEYWORD).bind(id, text).run();
-        },
-        catch: (cause) => ServiceError({ operation: "D1.upsertKeyword", cause }),
-      }),
-    query: (text, limit) =>
-      Effect.suspend(() => {
-        const expression = keywordExpression(text);
-        if (!expression) return Effect.succeed([]);
-        return Effect.tryPromise({
-          try: () => db.prepare(QUERY_KEYWORD).bind(expression, limit).all(),
-          catch: (cause) => ServiceError({ operation: "D1.queryKeyword", cause }),
-        }).pipe(
-          Effect.flatMap((response) =>
-            Schema.decodeUnknownEffect(Matches)(response.results).pipe(
-              Effect.mapError((cause) =>
-                ServiceError({ operation: "D1.invalidKeywordResults", cause }),
-              ),
-            ),
-          ),
-        );
-      }),
-  });
 
 export const embeddingCacheKey = (text: string) =>
   hash(["embedding-cache-v1", EMBEDDING_MODEL, EMBEDDING_POOLING, text]).pipe(
@@ -353,67 +260,100 @@ const text = (object: StoredObject) => new TextDecoder().decode(object.bytes);
 const readValues = (object: StoredObject | null) =>
   object ? Option.getOrNull(readEmbedding(text(object))) : null;
 
-// The cache identity is shared by passage and query embeddings, not their source IDs.
-export const cachedEmbed = (input: string) =>
-  embeddingCacheKey(input).pipe(
-    Effect.flatMap((key) =>
-      ObjectStore.use((store) => {
-        const lockKey = key.replace("cache/embeddings/", "cache/embedding-locks/");
-        const blocked = () => DeletionReader.use((deletions) => deletions.embeddingBlocked(key));
-        const lookup = () =>
-          blocked().pipe(
-            Effect.flatMap((isBlocked) =>
-              isBlocked ? Effect.succeed(null) : store.read(key).pipe(Effect.map(readValues)),
-            ),
-          );
-        const attempt = (): Effect.Effect<
-          EmbeddingValues,
-          ServiceError,
-          typeof Embeddings.Identifier | typeof DeletionReader.Identifier
-        > =>
-          Effect.gen(function* () {
-            // Shared text may still be embedded, but never cached after removal.
-            if (yield* blocked())
-              return yield* Embeddings.use((embeddings) => embeddings.embed(input));
-            const cached = yield* lookup();
-            if (cached) return cached;
-            const lock = yield* store.read(lockKey);
-            const lease = lock ? Option.getOrNull(readLease(text(lock))) : null;
-            if (lease && lease.expiresAt > Date.now())
-              return yield* Effect.sleep("100 millis").pipe(Effect.flatMap(attempt));
-            // Malformed/expired leases can be reclaimed using their current ETag.
-            const etag = yield* store.write(
-              lockKey,
-              { expiresAt: Date.now() + 120_000, owner: crypto.randomUUID() },
-              lock?.etag ?? null,
-            );
-            if (!etag) return yield* Effect.sleep("100 millis").pipe(Effect.flatMap(attempt));
-            return yield* Effect.gen(function* () {
-              const cached = yield* lookup();
-              if (cached) return cached;
-              const values = yield* Embeddings.use((embeddings) => embeddings.embed(input));
-              // Snapshot before the deletion check, then compare-and-swap. A
-              // deletion replaces values with a tiny tombstone, changing the
-              // ETag so even a delayed/cancelled writer cannot resurrect them.
+// Cache identities and CAS tombstones are unchanged. Acquire missing-key leases
+// in a stable order; release all acquired leases before retrying a busy batch.
+export const cachedEmbedMany = (inputs: readonly string[]) =>
+  Effect.gen(function* () {
+    const store = yield* ObjectStore;
+    const deletions = yield* DeletionReader;
+    const entries = yield* Effect.forEach([...new Set(inputs)], (input) =>
+      embeddingCacheKey(input).pipe(Effect.map((key) => ({ input, key }))),
+    );
+    const ordered = [...entries].sort((a, b) => a.key.localeCompare(b.key));
+    const attempt = (): Effect.Effect<
+      readonly EmbeddingValues[],
+      ServiceError,
+      typeof Embeddings.Identifier
+    > =>
+      Effect.gen(function* () {
+        const blocked = new Set(
+          yield* deletions.embeddingsBlocked(ordered.map((entry) => entry.key)),
+        );
+        const values = new Map<string, EmbeddingValues>();
+        const leases: Array<{ key: string; etag: string }> = [];
+        const work = Effect.gen(function* () {
+          const missing: typeof entries = [];
+          for (const entry of ordered) {
+            const cached = blocked.has(entry.key) ? null : readValues(yield* store.read(entry.key));
+            if (cached) {
+              values.set(entry.input, cached);
+              continue;
+            }
+            if (!blocked.has(entry.key)) {
+              const key = entry.key.replace("cache/embeddings/", "cache/embedding-locks/");
               const previous = yield* store.read(key);
-              const removed = previous && Option.isSome(cacheTombstone(text(previous)));
-              if (!removed && !(yield* blocked()))
-                yield* store.write(key, values, previous?.etag ?? null);
-              return values;
-            }).pipe(
-              Effect.ensuring(
-                store
-                  .write(lockKey, { expiresAt: 0 }, etag)
-                  .pipe(Effect.catchTag("ServiceError", () => Effect.void)),
+              const lease = previous ? Option.getOrNull(readLease(text(previous))) : null;
+              if (lease && lease.expiresAt > Date.now()) return null;
+              const etag = yield* store.write(
+                key,
+                { expiresAt: Date.now() + 120_000, owner: crypto.randomUUID() },
+                previous?.etag ?? null,
+              );
+              if (!etag) return null;
+              leases.push({ key, etag });
+              const cached = readValues(yield* store.read(entry.key));
+              if (cached) {
+                values.set(entry.input, cached);
+                continue;
+              }
+            }
+            missing.push(entry);
+          }
+          // Parse all provider outputs before writing any cache entry.
+          const generated = missing.length
+            ? yield* Embeddings.use((embeddings) =>
+                embeddings.embedMany(missing.map((entry) => entry.input)),
+              )
+            : [];
+          const fenced = new Set(
+            yield* deletions.embeddingsBlocked(missing.map((entry) => entry.key)),
+          );
+          for (let i = 0; i < missing.length; i++) {
+            const entry = missing[i]!;
+            const vector = generated[i]!;
+            values.set(entry.input, vector);
+            const previous = yield* store.read(entry.key);
+            if (
+              !blocked.has(entry.key) &&
+              !fenced.has(entry.key) &&
+              !(previous && Option.isSome(cacheTombstone(text(previous))))
+            )
+              yield* store.write(entry.key, vector, previous?.etag ?? null);
+          }
+          return inputs.map((input) => values.get(input)!);
+        });
+        const result = yield* work.pipe(
+          Effect.ensuring(
+            Effect.suspend(() =>
+              Effect.forEach(
+                leases,
+                (lease) =>
+                  store
+                    .write(lease.key, { expiresAt: 0 }, lease.etag)
+                    .pipe(Effect.catchTag("ServiceError", () => Effect.void)),
+                { discard: true },
               ),
-            );
-          });
-        return attempt().pipe(
-          Effect.timeout("30 seconds"),
-          Effect.catchTag("TimeoutError", () =>
-            Effect.fail(ServiceError({ operation: "AI.embeddingTimeout" })),
+            ),
           ),
         );
-      }),
+        return result ?? (yield* Effect.sleep("100 millis").pipe(Effect.flatMap(attempt)));
+      });
+    return yield* attempt();
+  }).pipe(
+    Effect.timeout("30 seconds"),
+    Effect.catchTag("TimeoutError", () =>
+      Effect.fail(ServiceError({ operation: "AI.embeddingTimeout" })),
     ),
   );
+export const cachedEmbed = (input: string) =>
+  cachedEmbedMany([input]).pipe(Effect.map((values) => values[0]!));

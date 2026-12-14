@@ -7,6 +7,7 @@ import {
   begin,
   enqueue,
   fail,
+  defer,
   settle,
   queuedAction,
   startAction,
@@ -50,6 +51,19 @@ describe("typed processor state", () => {
     expect(fail(begin({ ...failed, failures: 20 }, 300), 400, "failed").nextAttemptAt).toBe(
       3_600_400,
     );
+  });
+
+  it("defers capacity without consuming the intent or incrementing failures", () => {
+    const running = begin({ ...enqueue(null, deletion, 100), failures: 2 }, 101);
+    const waiting = defer(running, 5000);
+    expect(Schema.decodeUnknownSync(Machine)(waiting)).toMatchObject({
+      status: "scheduled",
+      event: deletion,
+      revision: running.revision,
+      failures: 2,
+      nextAttemptAt: 5000,
+    });
+    expect(fail(begin(waiting, 5000), 5001, "Postgres.unavailable").failures).toBe(3);
   });
 
   it("tracks action runs separately from phase transitions", () => {

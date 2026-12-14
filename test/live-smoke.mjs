@@ -70,12 +70,12 @@ const state = await waitFor(
   },
   180_000,
 );
-assert.ok(state.lastVectorMutationId, "Missing Vectorize mutation receipt");
+assert.ok(state.lastVectorMutationId, "Missing Postgres commit acknowledgement");
 assert.equal(state.indexingBatch.status, "complete");
 const batch = await json(`/indexing/batches/${state.indexingBatch.id}`);
 assert.equal(batch.mutationId, state.lastVectorMutationId);
 assert.equal(batch.status, "complete");
-console.log(`Vectorize accepted mutation: ${state.lastVectorMutationId}`);
+console.log(`Postgres acknowledged commit: ${state.lastVectorMutationId}`);
 
 const ourPassage = (result) =>
   result.results.find((passage) => passage.reference?.transcriptId === upload.transcriptId);
@@ -92,7 +92,7 @@ const checkMatch = (result, mode) => {
 checkMatch(await json("/search", { query: marker, mode: "keyword", topK: 3 }), "keyword");
 // Submission is not visibility. Wait for the specific passage, not a dashboard count.
 const semantic = await waitFor(
-  "Vectorize visibility",
+  "Postgres search visibility",
   async () => {
     const result = await json("/search", { query: transcript, mode: "semantic", topK: 10 });
     return ourPassage(result) ? result : null;

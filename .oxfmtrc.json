@@ -9,6 +9,8 @@
     "worker-configuration.d.ts",
     "src/server/query-engine/tokenizer/",
     "package-lock.json",
-    ".astro/"
+    ".astro/",
+    ".stryker-tmp/",
+    "reports/mutation/"
   ]
 }

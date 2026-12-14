@@ -35,11 +35,7 @@ describe("upload and search API", () => {
       ],
     });
     expect(f.query).toHaveBeenCalledWith(Array(DIMENSIONS).fill(25), 5);
-    const status = await f.run(
-      new Request(`https://example.com/uploads/${upload.id}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      }),
-    );
+    const status = await f.request(`/uploads/${upload.id}`);
     expect(await status.json()).toMatchObject({ status: "submitted", indexedPassages: 1 });
     expect(f.objects.get(upload.key)?.bytes).toEqual(upload.bytes);
   });
@@ -110,31 +106,19 @@ describe("upload and search API", () => {
     ["a".repeat(8193), "application/json", 413],
   ])("rejects malformed/non-JSON/oversized bodies", async (body, contentType, status) => {
     const f = fixture();
-    const response = await f.run(
-      new Request("https://example.com/uploads", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": contentType },
-        body,
-      }),
-    );
+    const response = await f.request("/uploads", {
+      method: "POST",
+      headers: { "Content-Type": contentType },
+      body,
+    });
     expect(response.status).toBe(status);
     expect(f.objects.size).toBe(0);
   });
   it("reports old routes, missing uploads and wrong methods", async () => {
     const f = fixture();
     expect((await f.send("/ingest", {})).status).toBe(404);
-    expect(
-      (
-        await f.run(
-          new Request("https://example.com/uploads/00000000-0000-0000-0000-000000000000", {
-            headers: { Authorization: `Bearer ${token}` },
-          }),
-        )
-      ).status,
-    ).toBe(404);
-    const response = await f.run(
-      new Request("https://example.com/search", { headers: { Authorization: `Bearer ${token}` } }),
-    );
+    expect((await f.request("/uploads/00000000-0000-0000-0000-000000000000")).status).toBe(404);
+    const response = await f.request("/search");
     expect(response.status).toBe(405);
     expect(response.headers.get("Allow")).toBe("POST");
   });

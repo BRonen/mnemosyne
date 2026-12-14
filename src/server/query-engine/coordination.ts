@@ -1,3 +1,4 @@
+import { admissionGate } from "./admission";
 import { Context, Effect, Layer, Schema } from "effect";
 import { ServiceError } from "./model";
 import { WatchEvent, ProcessorStatus, type Progress } from "../../shared/processor";
@@ -5,17 +6,19 @@ import {
   Batch,
   BatchReader,
   batchOwnerKey,
-  Deletion,
-  legacyBatch,
+  StoredDeletion,
   Outbox,
   localOutbox,
-  deletionReaderLayer,
-  deletionWriterLayer,
-  passageOwnersLayer,
   localDeletionState,
 } from "./state";
-import { cloudflareLayer, objectStoreLayer, keywordLayer } from "./services";
-import { searchCacheLayer } from "./search";
+import { embeddingLayer, objectStoreLayer } from "./services";
+import {
+  postgresConnection,
+  postgresLayer,
+  postgresFence,
+  postgresDeletionReaderLayer,
+  postgresDeletionWriterLayer,
+} from "./postgres";
 
 export const ProcessorStatusReader = Context.Service<{
   get: (id: string) => Effect.Effect<typeof ProcessorStatus.Type, ServiceError>;
@@ -73,7 +76,7 @@ export const remoteBatchLayer = (env: Env) =>
         const object = await env.DOCUMENTS.get(batchOwnerKey(id));
         const owner = object
           ? Schema.decodeUnknownSync(Owner)(await object.json()).transcriptId
-          : (await legacyBatch(env.KEYWORDS, id))?.job_id;
+          : undefined;
         return owner ? readBatch(await env.TRANSCRIPT_JOBS.getByName(owner).batch(id)) : null;
       }),
     forJob: (id) =>
@@ -95,18 +98,16 @@ export const remoteBatchLayer = (env: Env) =>
   });
 const remoteDeletionRead = (env: Env) => (id: string) =>
   call("DO.deletionRead", async () =>
-    Schema.decodeUnknownSync(Schema.NullOr(Deletion))(
+    Schema.decodeUnknownSync(Schema.NullOr(StoredDeletion))(
       await env.TRANSCRIPT_JOBS.getByName(id).deletion(id),
     ),
   );
 
 const sharedEngineLayer = (env: Env) =>
   Layer.mergeAll(
-    cloudflareLayer(env),
     objectStoreLayer(env.DOCUMENTS),
-    keywordLayer(env.KEYWORDS),
-    passageOwnersLayer(env.KEYWORDS),
-    searchCacheLayer(env.KEYWORDS, env.API_TOKEN),
+    embeddingLayer(env, admissionGate(env.ADMISSION)),
+    postgresLayer(postgresConnection(env), env.API_TOKEN),
   );
 
 export const requestEngineLayer = (env: Env) =>
@@ -114,7 +115,7 @@ export const requestEngineLayer = (env: Env) =>
     sharedEngineLayer(env),
     processorStatusLayer(env),
     remoteBatchLayer(env),
-    deletionReaderLayer(env.KEYWORDS, remoteDeletionRead(env)),
+    postgresDeletionReaderLayer(postgresConnection(env), remoteDeletionRead(env)),
   );
 
 export const processorEngineLayer = (
@@ -122,12 +123,13 @@ export const processorEngineLayer = (
   storage: DurableObjectStorage,
   report?: (progress: Progress) => void,
 ) => {
-  const lifecycle = localDeletionState(storage, env.KEYWORDS);
+  const url = postgresConnection(env);
+  const lifecycle = localDeletionState(storage, postgresFence(url));
   return Layer.mergeAll(
     sharedEngineLayer(env),
     progressLayer(report),
     Layer.succeed(Outbox, localOutbox(storage, env.DOCUMENTS)),
-    deletionReaderLayer(env.KEYWORDS, lifecycle.get),
-    deletionWriterLayer(env.KEYWORDS, lifecycle),
+    postgresDeletionReaderLayer(url, lifecycle.get),
+    postgresDeletionWriterLayer(url, lifecycle),
   );
 };

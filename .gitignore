@@ -12,3 +12,6 @@ dist/
 coverage/
 
 .astro/
+
+.stryker-tmp/
+reports/mutation/

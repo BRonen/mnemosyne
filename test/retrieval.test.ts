@@ -82,7 +82,7 @@ describe("retrieval modes", () => {
     expect(f.query).not.toHaveBeenCalled();
   });
 
-  it("semantic mode does not touch D1", async () => {
+  it("semantic mode does not run keyword retrieval", async () => {
     const f = fixture();
     seed(f);
     expect(
@@ -117,9 +117,11 @@ describe("retrieval modes", () => {
       if (failed === "embedding")
         f.embed.mockReturnValue(Effect.fail(ServiceError({ operation: "AI.embed" })));
       if (failed === "vector")
-        f.query.mockReturnValue(Effect.fail(ServiceError({ operation: "Vectorize.query" })));
+        f.query.mockReturnValue(Effect.fail(ServiceError({ operation: "Postgres.queryVector" })));
       if (failed === "keyword")
-        f.keywordQuery.mockReturnValue(Effect.fail(ServiceError({ operation: "D1.queryKeyword" })));
+        f.keywordQuery.mockReturnValue(
+          Effect.fail(ServiceError({ operation: "Postgres.queryKeyword" })),
+        );
       const result = await (await f.send("/search", { query: "SQLite" })).json();
       expect(result).toMatchObject({
         retrieval: {
@@ -137,7 +139,9 @@ describe("retrieval modes", () => {
     const f = fixture();
     seed(f);
     f.embed.mockReturnValue(Effect.fail(ServiceError({ operation: "AI.embed" })));
-    f.keywordQuery.mockReturnValue(Effect.fail(ServiceError({ operation: "D1.queryKeyword" })));
+    f.keywordQuery.mockReturnValue(
+      Effect.fail(ServiceError({ operation: "Postgres.queryKeyword" })),
+    );
     expect((await f.send("/search/answer", { query: "SQLite" })).status).toBe(502);
     expect(f.generate).not.toHaveBeenCalled();
   });
@@ -228,11 +232,11 @@ describe("retrieval modes", () => {
     ).toHaveLength(64);
   });
 
-  it("retries a failed D1 write before advancing a checkpoint", async () => {
+  it("retries a failed Postgres write before advancing a checkpoint", async () => {
     const f = fixture();
     const upload = await f.upload("SQLite avoids another server.");
     f.keywordUpsert.mockImplementationOnce(() =>
-      Effect.fail(ServiceError({ operation: "D1.upsertKeyword" })),
+      Effect.fail(ServiceError({ operation: "Postgres.stageKeyword" })),
     );
     await f.poll();
     expect(f.json(jobKey(upload.id)).nextByte).toBe(0);
@@ -290,7 +294,7 @@ describe("retrieval modes", () => {
         }),
       );
     f.keywordUpsert.mockImplementationOnce(() =>
-      Effect.fail(ServiceError({ operation: "D1.upsertKeyword" })),
+      Effect.fail(ServiceError({ operation: "Postgres.stageKeyword" })),
     );
     expect((await f.send("/indexes/keyword/backfill", {})).status).toBe(502);
     const first = (await (await f.send("/indexes/keyword/backfill", {})).json()) as {
