@@ -1012,6 +1012,45 @@ it with PostgreSQL, then run again at the same `BASE_URL` (the origin, without a
 API path). Keep `API_TOKEN` unchanged unless you rotate it during deployment.
 The `backend` tag labels the results; it does not change the requests or workload.
 
+#### Production results from December 14, 2026
+
+**PostgreSQL reduced p95 latency by 88% for passages and 85% for full transcripts.**
+The D1 + Vectorize baseline passed all thresholds. The final PostgreSQL run
+failed because one keyword-mode `/search/answer` request reached the 30-second
+client timeout (k6 error `1050`). The other 323 requests returned HTTP 200.
+
+Both runs used the [12 sample transcripts](examples/postmortems/transcripts/),
+four virtual users in São Paulo and the same 12 questions. Each endpoint and
+search mode combination received 36 requests. The figures below use Grafana
+Cloud's finalized `http_req_duration` metrics across all requests, including
+the timeout. The column headings include the Grafana run IDs.
+
+| Metric                | D1 + Vectorize (9192626) | PlanetScale PostgreSQL (9195369) |
+| --------------------- | -----------------------: | -------------------------------: |
+| Execution time        |                    5 min |                       3 min 24 s |
+| HTTP 200 responses    |                324 / 324 |                        323 / 324 |
+| Passed checks         |                648 / 648 |                        646 / 647 |
+| Degraded responses    |                        0 |                                0 |
+| Mean request duration |                 3,563 ms |                         2,349 ms |
+| Passage search p95    |                 2,998 ms |                           359 ms |
+| Full transcript p95   |                 3,440 ms |                           499 ms |
+| Generated answer p95  |                 9,714 ms |                         8,704 ms |
+
+The timeout failed the HTTP 200 check. The script skips the response-body check
+when it receives no HTTP response, which accounts for the one fewer check.
+
+| Passage search p95 by mode | D1 + Vectorize | PlanetScale PostgreSQL |
+| -------------------------- | -------------: | ---------------------: |
+| Keyword (BM25)             |       1,223 ms |                 388 ms |
+| Semantic                   |       1,783 ms |                 537 ms |
+| Hybrid                     |       3,104 ms |                 356 ms |
+
+These runs measure end-to-end performance on a small dataset. Answer latency
+includes model generation. Both runs used a **30-second timeout for every endpoint**
+and checked the exact request count inside k6. The benchmark at commit
+`96e263a` preserves those settings. For a direct comparison, use that version
+for both deployments.
+
 #### Run remotely on Grafana Cloud Free
 
 As of December 11, 2026, [Grafana Cloud Free](https://grafana.com/pricing/)
