@@ -13,12 +13,11 @@ export const requestDeletion = (id: string) =>
     const store = yield* ObjectStore;
     if (!(yield* store.head(jobKey(id))))
       return yield* Effect.fail(HttpError({ status: 404, message: "Transcript not found" }));
-    // Persist the event and local deletion status synchronously. External
-    // cleanup and the search fence are handled asynchronously by the alarm.
+    // The scheduler persists the intent and commits the search fence before
+    // acknowledging deletion. The alarm owns all resumable cleanup.
     yield* TranscriptScheduler.use((scheduler) =>
       scheduler.watch({ kind: "delete", transcriptId: id }),
     );
-    // watch() commits deletion state and its alarm before acknowledging the event.
     const accepted = yield* deletions.get(id);
     if (!accepted) return yield* Effect.fail(ServiceError({ operation: "DO.missingDeletion" }));
     return deletionSummary(accepted);

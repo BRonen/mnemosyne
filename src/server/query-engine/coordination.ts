@@ -1,4 +1,4 @@
-import { admissionGate } from "./admission";
+import { admissionGate, deferredAt } from "./admission";
 import { Context, Effect, Layer, Schema } from "effect";
 import { ServiceError } from "./model";
 import { WatchEvent, ProcessorStatus, type Progress } from "../../shared/processor";
@@ -38,15 +38,20 @@ export const TranscriptScheduler = Context.Service<{
   watch: (event: WatchEvent) => Effect.Effect<void, ServiceError>;
 }>("conversation-search/TranscriptScheduler");
 
-export const schedulerLayer = (namespace: {
-  getByName: (id: string) => { watch: (event: WatchEvent) => Promise<void> };
-}) =>
+const schedulerLayer = (namespace: Env["TRANSCRIPT_JOBS"], fence: (id: string) => Promise<void>) =>
   Layer.succeed(TranscriptScheduler, {
     watch: (event) =>
-      Effect.tryPromise({
-        try: () => namespace.getByName(event.transcriptId).watch(event),
-        catch: (cause) => ServiceError({ operation: "TranscriptProcessor.watch", cause }),
-      }),
+      call("TranscriptProcessor.watch", () =>
+        namespace.getByName(event.transcriptId).watch(event),
+      ).pipe(
+        // The alarm is durable first. Even a lost SQL acknowledgement will be
+        // replayed by the actor. A successful DELETE must already hide the data.
+        Effect.flatMap(() =>
+          event.kind === "delete"
+            ? call("Postgres.deletionFence", () => fence(event.transcriptId))
+            : Effect.void,
+        ),
+      ),
   });
 
 export const ActionProgress = Context.Service<{
@@ -67,7 +72,10 @@ export const progressLayer = (report?: (progress: Progress) => void) =>
 
 const Owner = Schema.Struct({ transcriptId: Schema.String });
 const call = <A>(operation: string, run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => ServiceError({ operation, cause }) });
+  Effect.tryPromise({
+    try: run,
+    catch: (cause) => ServiceError({ operation, cause, retryAt: deferredAt(cause) }),
+  });
 const readBatch = Schema.decodeUnknownSync(Schema.NullOr(Batch));
 export const remoteBatchLayer = (env: Env) =>
   Layer.succeed(BatchReader, {
@@ -103,30 +111,33 @@ const remoteDeletionRead = (env: Env) => (id: string) =>
     ),
   );
 
-const sharedEngineLayer = (env: Env) =>
+const sharedEngineLayer = (env: Env, db: ReturnType<typeof postgresConnection>) =>
   Layer.mergeAll(
     objectStoreLayer(env.DOCUMENTS),
     embeddingLayer(env, admissionGate(env.ADMISSION)),
-    postgresLayer(postgresConnection(env), env.API_TOKEN),
+    postgresLayer(db, env.API_TOKEN),
   );
 
-export const requestEngineLayer = (env: Env) =>
-  Layer.mergeAll(
-    sharedEngineLayer(env),
+export const requestEngineLayer = (env: Env, workload: "search" | "lifecycle") => {
+  const db = postgresConnection(env, workload);
+  return Layer.mergeAll(
+    sharedEngineLayer(env, db),
+    schedulerLayer(env.TRANSCRIPT_JOBS, postgresFence(db)),
     processorStatusLayer(env),
     remoteBatchLayer(env),
-    postgresDeletionReaderLayer(postgresConnection(env), remoteDeletionRead(env)),
+    postgresDeletionReaderLayer(db, remoteDeletionRead(env)),
   );
+};
 
 export const processorEngineLayer = (
   env: Env,
   storage: DurableObjectStorage,
   report?: (progress: Progress) => void,
 ) => {
-  const url = postgresConnection(env);
+  const url = postgresConnection(env, "lifecycle");
   const lifecycle = localDeletionState(storage, postgresFence(url));
   return Layer.mergeAll(
-    sharedEngineLayer(env),
+    sharedEngineLayer(env, url),
     progressLayer(report),
     Layer.succeed(Outbox, localOutbox(storage, env.DOCUMENTS)),
     postgresDeletionReaderLayer(url, lifecycle.get),

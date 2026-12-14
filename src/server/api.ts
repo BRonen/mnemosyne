@@ -83,6 +83,7 @@ export const createApi = <Bindings extends { API_TOKEN?: string }>(
     program: Effect.Effect<Response, never, ApiServices>,
     bindings: Bindings,
     signal: AbortSignal,
+    workload: "search" | "lifecycle",
   ) => Promise<Response>,
 ) => {
   type ApiEnvironment = { Bindings: Bindings };
@@ -142,6 +143,7 @@ export const createApi = <Bindings extends { API_TOKEN?: string }>(
       ),
       c.env,
       c.req.raw.signal,
+      c.req.path.startsWith("/search") ? "search" : "lifecycle",
     );
 
   const allowedMethods = new Map<string, string[]>();

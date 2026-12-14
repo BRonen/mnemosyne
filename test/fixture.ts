@@ -307,7 +307,6 @@ export const fixture = () => {
   const deletionService: typeof DeletionReader.Service &
     typeof DeletionWriter.Service &
     typeof PassageOwners.Service = {
-    deletedTranscripts: (ids) => Effect.sync(() => ids.filter((id) => deletions.has(id))),
     get: (id) => Effect.sync(() => deletions.get(id) ?? null),
     start: (id) =>
       Effect.sync(() => {
@@ -410,8 +409,15 @@ export const fixture = () => {
     Layer.succeed(Documents, {
       put,
       get,
-      getMany: (ids) =>
-        Effect.forEach(ids, get).pipe(Effect.map((rows) => rows.filter((row) => row !== null))),
+      getMany: (ids, limit) =>
+        Effect.forEach(ids, get).pipe(
+          Effect.map((rows) =>
+            rows
+              .filter((row) => row !== null)
+              .filter((row) => !row.reference || !deletions.has(row.reference.transcriptId))
+              .slice(0, limit),
+          ),
+        ),
       stageMany: (passages) =>
         Effect.forEach(
           passages,

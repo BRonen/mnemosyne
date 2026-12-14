@@ -114,8 +114,7 @@
   "hyperdrive": [
     {
       "binding": "SEARCH_DB",
-      // Replace with the production Hyperdrive ID before deployment.
-      "id": "00000000000000000000000000000000",
+      "id": "833a11c1d3364e5f9bfbf6b139de77b0",
       "localConnectionString": "postgres://mnemosyne:local-development@127.0.0.1:5433/mnemosyne",
     },
   ],

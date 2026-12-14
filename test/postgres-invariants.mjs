@@ -163,6 +163,13 @@ export const postgresInvariants = async (url, sql) => {
       before,
     );
     assert.equal((await run(KeywordIndex.use((k) => k.query("atomicneedle", 10)))).length, 4);
+    const ranked = await run(
+      Documents.use((d) => d.getMany(["missing", ids[2], ids[0], ids[1]], 2)),
+    );
+    assert.deepEqual(
+      ranked.map((d) => d.id),
+      [ids[2], ids[0]],
+    );
     console.log(
       "PASS: multi-row staging/publication rollback and committed-but-unacknowledged replay",
     );

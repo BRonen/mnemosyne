@@ -134,9 +134,10 @@ Lead image with pgvector added. No host Rust extension toolchain is needed.
 ### PostgreSQL search backend
 
 `npm run dev` selects Wrangler's `postgres` environment. All environments require
-`SEARCH_DB`; Postgres is the only search backend. Both Hyperdrive IDs are placeholders.
-Set the top-level ID to your actual production Hyperdrive resource before deploying.
-Local development uses `localConnectionString` and requires no remote database.
+the `SEARCH_DB` Hyperdrive binding. The top-level ID in `wrangler.jsonc` points to
+Mnemosyne's production Hyperdrive configuration. For a separate deployment, replace
+that ID with your own. The local `postgres` environment keeps a placeholder ID and
+uses `localConnectionString` without connecting to production.
 
 Without Nix, start Docker and use:
 
@@ -220,8 +221,8 @@ then use a restricted application role through a Cloudflare Hyperdrive binding
 named `SEARCH_DB`. **Disable Hyperdrive query caching**: the application manages
 cache invalidation and deletion visibility itself. Grant the app role schema usage
 and table SELECT/INSERT/UPDATE/DELETE; it needs no extension or schema-creation
-permissions. Replace the local placeholder with the real Hyperdrive configuration
-on the existing Worker, preserving its DO/R2 bindings. Compare passage counts,
+permissions. Verify the top-level Hyperdrive ID on the existing Worker and
+preserve its Durable Object and R2 bindings. Compare passage counts,
 ownership, deletion fences and retrieval results before resuming writes. Do not
 remove D1/Vectorize resources until cutover has been verified. The old backend is no longer included in this codebase. Rollback to an older
 deployment after Postgres writes requires data reconciliation.
@@ -287,7 +288,8 @@ uploads. The browser and curl examples use the same HTTP API; no RPC protocol is
 `requestEngineLayer` supplies deletion reads and passage ownership registration
 (needed by backfill), but no deletion writer or batch execution service.
 `processorEngineLayer` supplies those mutation capabilities only inside the owning
-Durable Object. HTTP deletion requests dispatch an event through `TranscriptScheduler`.
+Durable Object. For DELETE, `TranscriptScheduler` also writes the Postgres search
+fence after the actor has persisted the event.
 
 Service errors retain their original cause internally. Error logs include only
 operation/retry information and selected provider codes, HTTP statuses, and failure
@@ -653,7 +655,7 @@ quality and resistance to instructions inside transcripts still need evaluation.
 - Each transcript has its own SQLite-backed `TranscriptProcessor`, addressed by ID.
   Each alarm processes one bounded step or up to four passages, then schedules the
   next step. Different transcripts run concurrently without a global scan or lease.
-- Only alarms execute indexing and deletion. Cloudflare serializes alarms within
+- Only alarms execute indexing and deletion cleanup. Cloudflare serializes alarms within
   an object; RPC calls only persist intent and wakeups. Deletion waits for an in-flight
   indexing step before cleanup. Each actor-local batch retains its five-minute fencing lease,
   and R2 checkpoints use compare-and-swap.
@@ -735,12 +737,15 @@ this version never reads those tables. See the production cutover section above.
 ## Shared admission control
 
 The `ADMISSION` binding addresses one SQLite-backed `AdmissionController` per
-Worker environment (`shared-v1`). It grants short-lived permits before opening a
-Postgres client or invoking embedding inference. The defaults in Wrangler are:
+Worker environment (`shared-v1`). Lifecycle operations acquire a permit before
+opening a Postgres client. Search uses Hyperdrive's connection pool and SQL
+timeouts directly, including for result-cache operations. This avoids a round
+trip to a shared actor for each query step. Size the Hyperdrive pool for search
+traffic alongside the lifecycle workload. The table lists the Wrangler defaults.
 
 | Setting                         | Default | Meaning                                          |
 | ------------------------------- | ------- | ------------------------------------------------ |
-| `DATABASE_CONCURRENCY`          | 16      | Concurrent database operations/transactions      |
+| `DATABASE_CONCURRENCY`          | 16      | Concurrent lifecycle database operations         |
 | `EMBEDDING_CONCURRENCY`         | 8       | Concurrent embedding requests                    |
 | `EMBEDDING_REQUESTS_PER_MINUTE` | 2400    | Embedding requests in a rolling 60-second window |
 
@@ -761,8 +766,8 @@ execution: the owning DO keeps its alarm, prepared payload and progress.
 Capacity denial schedules another attempt without using the batch's eight-error
 retry budget. Status reports `waiting` with reason `capacity`. HTTP operations that
 cannot proceed return 503 and `Retry-After`; hybrid search may still use a healthy
-branch. An unavailable controller fails closed. Permits stay held until the
-underlying operation settles, even if a caller stops waiting. Provider execution
+branch. Operations requiring a permit fail closed if the controller is unavailable.
+Permits stay held until the underlying operation settles, even if a caller stops waiting. Provider execution
 after a crash is not exactly-once; normal replay fences still protect stored data.
 
 Apply `npm run db:migrate` for `0002_bounded_cache.sql`, which removes the old
@@ -789,15 +794,15 @@ There is no global generation counter or write-trigger invalidation. Newly index
 passages may take up to 15 seconds to appear in an already-cached query. Empty and
 degraded results are not cached; cache failures fall back to ordinary retrieval.
 
-Deletion visibility is stricter than freshness: every response hydrates documents
-and checks deletion state again. Cache writes acquire the same transcript locks as
-deletion, check permanent fences, and store indexed transcript dependencies. A
-committed deletion evicts only affected entries, and a late cache write cannot
-restore them. In-flight requests may already have read a passage before deletion.
+Even on a cache hit, Postgres filters out unpublished and deleted passages before
+returning the highest-ranked documents and source references. Search needs no
+per-transcript actor calls. Cache writes acquire the same transcript locks as
+deletion, check permanent fences, and store indexed transcript dependencies.
+A committed deletion evicts only affected entries, and a late cache write cannot
+restore them.
 
-Cached candidates are rehydrated from Postgres on each request, preserving current passages
-and source references. All query endpoints share retrieval caching when their effective
-parameters match. Answers themselves are regenerated, not cached. These caches reduce
+All query endpoints share retrieval caching when their effective parameters match.
+Answers themselves are regenerated, not cached. These caches reduce
 AI/index calls but add R2/Postgres operations and storage; they do not guarantee free usage.
 
 ## Backfill existing passages
@@ -822,12 +827,11 @@ of a removed transcript ID. Identical bytes resolve to the same deleted hash; on
 different file contents produce a different identity.
 
 1. Atomically persist the deletion event, local status, and alarm on the same
-   hash-addressed actor as indexing. DELETE waits for that durable commit and returns
-   202; it does not wait for cleanup. Search reads the actor’s tombstone and
-   filters the marked transcript even if a result cache still returns its
-   passage IDs. Requests already in progress may have read a result before deletion.
-2. The alarm persists a permanent Postgres search fence and runs cleanup, allowing its current
-   indexing step to finish first. New uploads use recorded passage ownership directly. Older uploads
+   hash-addressed actor as indexing. Before returning 202, DELETE also commits a
+   permanent Postgres search fence and evicts affected cache entries. Searches
+   already in progress may have read a result before deletion.
+2. The alarm repeats the same idempotent fence and runs cleanup after any
+   in-flight indexing step finishes. New uploads use recorded passage ownership directly. Older uploads
    discover ownership in bounded R2 listing pages before cleanup.
 3. Persist a manifest of at most 20 passage IDs and embedding-cache keys. Delete those
    Postgres rows in a transaction, removing vector and keyword entries together.
@@ -846,9 +850,15 @@ completed step schedules the next alarm immediately. Recovery uses persisted sta
 
 The DO deletion record and Postgres search fences/ownership records remain against indexing retries and keyword
 backfill. Only caches referencing the deleted transcript are evicted; other transcripts remain indexed.
-Deletion status is read from DO storage; failed actor reads fail closed. The
-acknowledgment path does not write to Postgres. Asynchronous cleanup retries database outages.
-Postgres retains only the search fence, not the deletion phase, cursor, attempts, or manifest.
+The actor owns the deletion phase, cursor, attempts and manifest. If the SQL
+fence fails after the actor records the event, DELETE returns an error. The
+transcript may still be searchable until the fence commits. The alarm retries
+independently, and the caller can safely repeat DELETE.
+
+When upgrading from a version that acknowledged deletion before writing the
+fence, pause deletions and let outstanding deletions complete before switching
+search traffic. Keep Hyperdrive query caching disabled.
+
 Identical text shares an embedding-cache key, so deleting one owner evicts that shared
 cached value too. Other transcripts can still use their own Postgres passages and generate
 embeddings, but that text is no longer cached. Small R2 cache markers plus conditional
@@ -1070,8 +1080,10 @@ BASE_URL=https://query.bronen.dev API_TOKEN="$TOKEN" npm run test:load:queries -
 all three modes (`semantic`, `keyword`, `hybrid`), and all three endpoints
 (`/search/passages`, `/search/transcript`, `/search/answer`). Four concurrent
 virtual users complete the same 108 combinations three times: 324 requests,
-including 108 answer-generation requests. There is a five-minute limit plus
-30 seconds to finish in-flight requests. The script neither changes transcripts
+including 108 answer-generation requests. k6 has 5 minutes 30 seconds to start
+all iterations, plus 30 seconds to finish in-flight requests. If fewer than 324
+requests complete, check `dropped_iterations` in Grafana before comparing runs.
+The final 30 seconds cannot be used to start new requests. The script neither changes transcripts
 nor retries requests. It uses the endpoints' normal score cutoffs and caching.
 
 Ensure both deployments have the same fully indexed dataset. Use the same cloud
@@ -1126,8 +1138,7 @@ SEARCH_URL=https://query.bronen.dev npm run test:live
 ```
 
 It reads the token from ignored `.dev.vars`, uses real services, and leaves a small
-synthetic transcript. Production credentials and a real Hyperdrive ID are required;
-the committed placeholders support local development and dry runs only.
+synthetic transcript. Verify the target deployment and its credentials before running it.
 
 References: [PlanetScale search](https://planetscale.com/docs/postgres/search),
 [Hyperdrive](https://developers.cloudflare.com/hyperdrive/),

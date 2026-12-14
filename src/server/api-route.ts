@@ -3,16 +3,15 @@ import { env } from "cloudflare:workers";
 import { Effect, Layer } from "effect";
 import { createApi } from "./api";
 import { transcriptWriterLayer } from "./query-engine/transcripts";
-import { schedulerLayer, requestEngineLayer } from "./query-engine/coordination";
+import { requestEngineLayer } from "./query-engine/coordination";
 import { answerLayer } from "./query-engine/answers";
 import { originalsLayer } from "./query-engine/services";
 
-const api = createApi<Env>((program, env, signal) =>
+const api = createApi<Env>((program, env, signal, workload) =>
   program.pipe(
     Effect.provide(
       Layer.mergeAll(
-        schedulerLayer(env.TRANSCRIPT_JOBS),
-        requestEngineLayer(env),
+        requestEngineLayer(env, workload),
         transcriptWriterLayer(env.DOCUMENTS),
         answerLayer(env.AI),
         originalsLayer(env.DOCUMENTS),

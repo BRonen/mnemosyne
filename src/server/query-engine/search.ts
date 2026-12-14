@@ -177,66 +177,49 @@ export const retrieveCandidates = (input: SearchInput) =>
     },
   );
 
-export const search = Effect.fn("search")((input: SearchInput) =>
-  SearchCache.use((cache) =>
-    cache.lookup(input).pipe(
-      Effect.flatMap((lookup) =>
-        (lookup.value ? Effect.succeed(lookup.value) : retrieveCandidates(input)).pipe(
-          Effect.flatMap(({ candidates, retrieval }) =>
-            Documents.use((documents) =>
-              documents.getMany(candidates.map((match) => match.id)).pipe(
-                Effect.flatMap((documents) => {
-                  const byId = new Map(documents.map((document) => [document.id, document]));
-                  const transcriptIds = [
-                    ...new Set(
-                      documents.flatMap((document) =>
-                        document.reference ? [document.reference.transcriptId] : [],
-                      ),
-                    ),
-                  ];
-                  return DeletionReader.use((deletions) =>
-                    deletions.deletedTranscripts(transcriptIds),
-                  ).pipe(
-                    Effect.map((status) => {
-                      const removed = new Set(status);
-                      return candidates.map((match) => {
-                        const document = byId.get(match.id);
-                        return !document ||
-                          (document.reference && removed.has(document.reference.transcriptId))
-                          ? null
-                          : {
-                              ...match,
-                              text: document.text,
-                              source: document.source,
-                              chunkIndex: document.chunkIndex,
-                              reference: document.reference,
-                            };
-                      });
-                    }),
-                  );
-                }),
-              ),
-            ).pipe(
-              Effect.tap((results) =>
-                !lookup.value &&
-                lookup.key &&
-                !retrieval.degraded &&
-                results.length > 0 &&
-                results.every((result) => result !== null)
-                  ? cache.put(lookup.key, { candidates, retrieval })
-                  : Effect.void,
-              ),
-              Effect.map((results) => ({
-                results: results.filter((result) => result !== null).slice(0, input.topK ?? 5),
-                retrieval,
-              })),
-            ),
-          ),
+export const search = Effect.fn("search")(function* (input: SearchInput) {
+  const cache = yield* SearchCache;
+  const lookup = yield* cache.lookup(input);
+  const { candidates, retrieval } = lookup.value ?? (yield* retrieveCandidates(input));
+  const limit = input.topK ?? 5;
+  // Even a cache hit goes through the same SQL snapshot that checks deletion
+  // fences. Only the visible top K documents cross the database connection.
+  const documents = candidates.length
+    ? yield* Documents.use((store) =>
+        store.getMany(
+          candidates.map((match) => match.id),
+          limit,
         ),
-      ),
-    ),
-  ),
-);
+      )
+    : [];
+  const byId = new Map(documents.map((doc) => [doc.id, doc]));
+  const results = candidates
+    .flatMap((match) => {
+      const document = byId.get(match.id);
+      return document
+        ? [
+            {
+              ...match,
+              text: document.text,
+              source: document.source,
+              chunkIndex: document.chunkIndex,
+              reference: document.reference,
+            },
+          ]
+        : [];
+    })
+    .slice(0, limit);
+  if (
+    !lookup.value &&
+    lookup.key &&
+    !retrieval.degraded &&
+    results.length > 0 &&
+    results.length === Math.min(limit, candidates.length)
+  ) {
+    yield* cache.put(lookup.key, { candidates, retrieval });
+  }
+  return { results, retrieval };
+});
 
 export type SearchResult = Effect.Success<ReturnType<typeof search>>["results"][number];
 

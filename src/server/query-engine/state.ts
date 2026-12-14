@@ -366,7 +366,6 @@ export const deletionSummary = (row: Deletion) => ({
 });
 
 export const DeletionReader = Context.Service<{
-  deletedTranscripts: (ids: readonly string[]) => Effect.Effect<readonly string[], ServiceError>;
   get: (id: string) => Effect.Effect<Deletion | null, ServiceError>;
   embeddingsBlocked: (keys: readonly string[]) => Effect.Effect<readonly string[], ServiceError>;
   embeddingBlocked: (key: string) => Effect.Effect<boolean, ServiceError>;

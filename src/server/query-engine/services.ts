@@ -23,7 +23,11 @@ export const Documents = Context.Service<{
   readonly stageMany: (
     passages: ReadonlyArray<{ document: Document; embeddingKey: string }>,
   ) => Effect.Effect<void, ServiceError>;
-  readonly getMany: (ids: readonly string[]) => Effect.Effect<readonly Document[], ServiceError>;
+  // Hydrate ranked IDs in order, excluding staged and tombstoned rows before limiting.
+  readonly getMany: (
+    ids: readonly string[],
+    limit?: number,
+  ) => Effect.Effect<readonly Document[], ServiceError>;
   readonly put: (document: Document) => Effect.Effect<void, ServiceError>;
   readonly get: (id: string) => Effect.Effect<Document | null, ServiceError>;
 }>("conversation-search/Documents");
@@ -310,11 +314,10 @@ export const cachedEmbedMany = (inputs: readonly string[]) =>
             missing.push(entry);
           }
           // Parse all provider outputs before writing any cache entry.
-          const generated = missing.length
-            ? yield* Embeddings.use((embeddings) =>
-                embeddings.embedMany(missing.map((entry) => entry.input)),
-              )
-            : [];
+          if (!missing.length) return inputs.map((input) => values.get(input)!);
+          const generated = yield* Embeddings.use((embeddings) =>
+            embeddings.embedMany(missing.map((entry) => entry.input)),
+          );
           const fenced = new Set(
             yield* deletions.embeddingsBlocked(missing.map((entry) => entry.key)),
           );

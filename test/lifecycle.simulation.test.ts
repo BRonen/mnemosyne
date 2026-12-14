@@ -157,6 +157,9 @@ const world = async () => {
         "machine",
         enqueue(storage.values.has("machine") ? machine() : null, input, Date.now()),
       );
+      // A successful DELETE commits the SQL fence after the durable event.
+      // The alarm independently replays it after a crash.
+      if (kind === "delete") fenced.add(upload.id);
     };
     const outbox = () =>
       localOutbox(storage, {
@@ -225,11 +228,12 @@ const world = async () => {
               f.stored.set(document.id, document);
             }),
           get: (id) => Effect.succeed(f.indexed.has(id) ? (f.stored.get(id) ?? null) : null),
-          getMany: (ids) =>
+          getMany: (ids, limit) =>
             Effect.succeed(
-              ids.flatMap((id) =>
-                f.indexed.has(id) && f.stored.has(id) ? [f.stored.get(id)!] : [],
-              ),
+              ids
+                .flatMap((id) => (f.indexed.has(id) && f.stored.has(id) ? [f.stored.get(id)!] : []))
+                .filter((doc) => !doc.reference || !fenced.has(doc.reference.transcriptId))
+                .slice(0, limit),
             ),
           stageMany: (passages) =>
             io("PG.stage", () => {
@@ -275,8 +279,6 @@ const world = async () => {
         }),
         Layer.succeed(DeletionReader, {
           get,
-          deletedTranscripts: (ids) =>
-            Effect.succeed(ids.filter((id) => storages.get(id)?.values.has("deletion"))),
           embeddingBlocked: (key) =>
             Effect.succeed(
               [...f.owners.values()].some(

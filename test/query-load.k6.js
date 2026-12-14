@@ -54,7 +54,7 @@ export const options = {
       executor: "shared-iterations",
       vus: 4,
       iterations,
-      maxDuration: "5m",
+      maxDuration: "5m30s",
       gracefulStop: "30s",
     },
   },
@@ -69,8 +69,15 @@ export const options = {
 
 export function setup() {
   // Cloud environment variables arrive on the runner, after local archiving.
-  if (!/^https?:\/\/[^/?#]+$/.test(baseUrl) || !token)
-    throw new Error("Set BASE_URL to the deployment origin and API_TOKEN to its bearer token");
+  const errors = [];
+  if (!baseUrl) errors.push("Missing BASE_URL. Pass -e BASE_URL=https://query.bronen.dev");
+  else if (!/^https?:\/\/[^/?#\s]+$/.test(baseUrl))
+    errors.push("Invalid BASE_URL. Use an HTTP(S) origin without an API path, query or fragment");
+  if (!token?.trim())
+    errors.push("Missing API_TOKEN. For hosted runs, set it in Grafana Cloud k6 environment variables");
+  else if (/^Bearer\s/i.test(token))
+    errors.push("API_TOKEN must contain only the token. Remove the Bearer prefix");
+  if (errors.length) throw new Error(errors.join("\n"));
 }
 
 export default function () {

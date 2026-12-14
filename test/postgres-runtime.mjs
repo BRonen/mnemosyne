@@ -68,6 +68,9 @@ export class TestTranscriptProcessor extends TranscriptProcessor {
 }
 export default { fetch: (request, bindings, ctx) => {
   const env = testEnv(bindings);
+  if (new URL(request.url).pathname.startsWith('/search')) {
+    env.TRANSCRIPT_JOBS = { getByName() { throw new Error('Search contacted a transcript actor'); } };
+  }
   if(request.headers.has('X-Lose-Completion')) {
     let calls = 0;
     env.TRANSCRIPT_JOBS = { getByName: id => ({
@@ -339,12 +342,13 @@ try {
       return { ...request, expiresAt: decision.expiresAt, token: decision.token };
     }),
   );
-  const blockedSearch = await call("/search", {
-    method: "POST",
-    body: JSON.stringify({ query: "capacityneedle", mode: "keyword" }),
-  });
-  assert.equal(blockedSearch.status, 503);
-  assert.ok(Number(blockedSearch.headers.get("Retry-After")) >= 1);
+  // Search uses the Hyperdrive pool even while background writers are saturated.
+  const available = await search("capacityneedle", "keyword");
+  assert.equal(available.retrieval.degraded, false);
+  assert.equal(available.results[0].reference.transcriptId, waiting.transcriptId);
+  const busyLifecycle = await call("/uploads/" + waiting.transcriptId + "/deletion");
+  assert.equal(busyLifecycle.status, 503);
+  assert.ok(Number(busyLifecycle.headers.get("Retry-After")) >= 1);
   let deletingForCapacity = (await mf.getDurableObjectNamespace("TRANSCRIPT_JOBS")).getByName(
     waiting.transcriptId,
   );
@@ -573,7 +577,25 @@ try {
   await sql.query(
     `CREATE TRIGGER test_fail_delete BEFORE DELETE ON mnemosyne.passages FOR EACH ROW EXECUTE FUNCTION mnemosyne.fail_publish()`,
   );
-  assert.equal((await call("/uploads/" + first.transcriptId, { method: "DELETE" })).status, 202);
+  // A failed SQL fence must leave a durable intent without acknowledging deletion.
+  await sql.query(
+    "CREATE TRIGGER test_fail_fence BEFORE INSERT ON mnemosyne.search_tombstones FOR EACH ROW EXECUTE FUNCTION mnemosyne.fail_publish()",
+  );
+  const remove = () => call("/uploads/" + first.transcriptId, { method: "DELETE" });
+  assert.equal((await remove()).status, 502);
+  assert.ok(await namespace.getByName(first.transcriptId).deletion(first.transcriptId));
+  await sql.query("DROP TRIGGER test_fail_fence ON mnemosyne.search_tombstones");
+  assert.equal((await remove()).status, 202);
+  assert.equal(
+    (
+      await sql.query("SELECT 1 FROM mnemosyne.search_tombstones WHERE transcript_id=$1", [
+        first.transcriptId,
+      ])
+    ).rowCount,
+    1,
+  );
+  assert.equal((await search("backups", "keyword")).results.length, 0);
+  await namespace.getByName(first.transcriptId).accelerateRetry();
   await eventually(
     "deletion retry",
     async () =>

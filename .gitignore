@@ -9,6 +9,7 @@ dist/
 !.dev.vars.example
 .env
 .env.*
+/planetscale.env
 coverage/
 
 .astro/

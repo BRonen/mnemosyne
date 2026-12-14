@@ -22,10 +22,11 @@ const Owners = Schema.Array(
 const Flag = Schema.Struct({ blocked: Schema.Boolean });
 const Connection = Schema.Struct({ connectionString: Schema.String.check(Schema.isMinLength(1)) });
 type Database = string | { url: string; gate: Gate };
-export const postgresConnection = (env: Env): Database => ({
-  url: Schema.decodeUnknownSync(Connection)(env.SEARCH_DB).connectionString,
-  gate: admissionGate(env.ADMISSION),
-});
+export const postgresConnection = (env: Env, workload: "search" | "lifecycle"): Database => {
+  const url = Schema.decodeUnknownSync(Connection)(env.SEARCH_DB).connectionString;
+  // Hyperdrive pools interactive SQL locally. Background jobs still need durable backpressure.
+  return workload === "search" ? url : { url, gate: admissionGate(env.ADMISSION) };
+};
 
 // A client belongs to one operation, never a module global or a suspended DO.
 // Hyperdrive pools the underlying production connections. Bound local operations
@@ -94,8 +95,12 @@ const ownersFor = async (client: Client, ids: readonly string[]) =>
 const lock = async (client: Client, ids: readonly string[]) => {
   // Separate statements after the lock get a fresh READ COMMITTED snapshot.
   // Shared by indexing, backfill and deletion, including different DO instances.
-  for (const id of [...new Set(ids)].sort())
-    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [id]);
+  if (!ids.length) return;
+  await client.query(
+    `SELECT pg_advisory_xact_lock(hashtextextended(id, 0))
+     FROM unnest($1::text[]) AS ids(id) ORDER BY id COLLATE "C"`,
+    [[...new Set(ids)]],
+  );
 };
 const blocked = async (client: Client, id: string) =>
   Schema.decodeUnknownSync(Flag)(
@@ -175,15 +180,17 @@ const stageMany = (url: Database, input: Parameters<typeof Documents.Service.sta
       if (conflicts.rowCount) throw new Error("Immutable passage conflict");
     }),
   );
-const getMany = (url: Database, ids: readonly string[]) =>
+const getMany = (url: Database, ids: readonly string[], limit = ids.length) =>
   call("getPassages", () =>
     withPostgres(url, async (client) =>
       Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ document: Document })))(
         (
           await client.query(
             `SELECT p.document FROM mnemosyne.passages p JOIN mnemosyne.passage_owners o USING(id)
-    WHERE p.id=ANY($1::text[]) AND p.embedding IS NOT NULL AND NOT EXISTS(SELECT 1 FROM mnemosyne.search_tombstones d WHERE d.transcript_id=o.transcript_id)`,
-            [ids],
+             WHERE p.id=ANY($1::text[]) AND p.embedding IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM mnemosyne.search_tombstones d WHERE d.transcript_id=o.transcript_id)
+             ORDER BY array_position($1::text[], p.id) LIMIT $2`,
+            [ids, limit],
           )
         ).rows,
       ).map((row) => row.document),
@@ -213,7 +220,7 @@ export const postgresLayer = (url: Database, scope: string) =>
     }),
     Layer.succeed(Documents, {
       stageMany: (passages) => stageMany(url, passages),
-      getMany: (ids) => getMany(url, ids),
+      getMany: (ids, limit) => getMany(url, ids, limit),
       put: (document) =>
         call("stagePassage", () =>
           transaction(url, async (client) => {
@@ -420,27 +427,6 @@ export const postgresDeletionReaderLayer = (
   get: typeof DeletionReader.Service.get,
 ) =>
   Layer.succeed(DeletionReader, {
-    deletedTranscripts: (ids) =>
-      Effect.gen(function* () {
-        const local = yield* Effect.forEach(
-          ids,
-          (id) => get(id).pipe(Effect.map((row) => (row ? id : null))),
-          { concurrency: 4 },
-        );
-        const fenced = yield* call("deletedTranscripts", () =>
-          withPostgres(url, async (client) =>
-            Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ transcript_id: Schema.String })))(
-              (
-                await client.query(
-                  "SELECT transcript_id FROM mnemosyne.search_tombstones WHERE transcript_id=ANY($1::text[])",
-                  [ids],
-                )
-              ).rows,
-            ).map((row) => row.transcript_id),
-          ),
-        );
-        return [...new Set([...local.filter((id) => id !== null), ...fenced])];
-      }),
     get: (id) =>
       get(id).pipe(
         Effect.flatMap((row) =>
