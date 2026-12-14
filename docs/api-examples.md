@@ -333,7 +333,7 @@ curl --fail-with-body -sS "$BASE_URL/search" \
 This tests whether the backup passage is retrieved for a paraphrase. It can also
 return other transcripts about backups; it does not restrict results to this example.
 
-For setup and implementation details, see [README.md](README.md).
+See [local setup](setup.md) and [how search works](architecture.md#retrieval-and-citations).
 
 ## Remove a transcript from search while keeping its original
 
@@ -351,8 +351,9 @@ curl --fail-with-body \
   --header "Authorization: Bearer $SEARCH_TOKEN"
 ```
 
-DELETE returns **202** after atomically persisting the event, status and alarm in
-the file’s Durable Object. Processing and deletion use the same actor. Repeat the GET until
+DELETE returns **202** after the Durable Object saves the deletion request and
+the Worker commits a PostgreSQL marker that hides the transcript from search.
+The same actor handles indexing and cleanup. Repeat the GET until
 `status` is `complete`; repeating DELETE is safe and returns **200** after completion.
 Both endpoints require bearer authentication. An unknown transcript returns 404;
 GET on an existing transcript without a deletion request also returns 404.
@@ -371,8 +372,9 @@ have read the transcript earlier. This operation does not erase the archived ori
 
 ## Resume existing jobs
 
-After completing the README’s Postgres cutover and draining old processors, register
-existing job metadata with the new processors. This does not re-upload originals.
+After [migrating the archive](setup.md#migrating-an-existing-archive)
+and draining old processors, register existing job metadata with the new
+processors. This does not re-upload originals.
 
 ```bash
 curl --fail-with-body -sS "$BASE_URL/indexing/resume" \
